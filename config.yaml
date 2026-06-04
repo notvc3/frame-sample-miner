@@ -1,0 +1,13 @@
+# Настройки Frame Sample Miner
+# Значения можно переопределить флагами командной строки
+
+target_fps: 1.0               # целевая частота кадров (по части видео с людьми)
+min_interval_sec: 0.5         # минимальный интервал между кадрами, сек
+visibility_threshold: 0.5     # порог confidence для occlusion-штрафа
+
+process_every_n: 1            # обрабатывать каждый N-й кадр
+inference_size: [1280, 720]   # разрешение для YOLO (ширина, высота)
+
+orb_features: 300             # число ORB-фич для гомографии
+ransac_threshold: 5.0         # порог RANSAC
+min_matches: 10               # минимум матчей для гомографии
