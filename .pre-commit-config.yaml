@@ -1,0 +1,18 @@
+# Установка:  pip install pre-commit && pre-commit install
+# Запуск вручную:  pre-commit run --all-files
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.16
+    hooks:
+      - id: ruff           # линтер (с автофиксом)
+        args: [--fix]
+      - id: ruff-format    # форматтер
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files   # не дать закоммитить веса/видео
+        args: [--maxkb=5000]

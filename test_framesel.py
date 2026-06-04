@@ -4,12 +4,31 @@
 Запуск:
   pytest test_framesel.py        # все тесты
   pytest test_framesel.py -v     # подробный вывод
+
+Тесты не требуют torch/ultralytics: тяжёлые импорты в framesel ленивые,
+поэтому проверяется чистая логика отбора, конфиг и хеширование.
 """
 
-from framesel import normalize_scores, select_frames
+import hashlib
 
+import cv2
+import numpy as np
+import pytest
+
+from framesel import (
+    Config,
+    VideoProcessingError,
+    compute_homography,
+    file_sha256,
+    load_config,
+    normalize_scores,
+    process_video,
+    select_frames,
+    selected_indices,
+)
 
 # ---- normalize_scores ----
+
 
 def test_normalize_scores_basic():
     """Два кадра с разными значениями — оба должны попасть в [0, 100]."""
@@ -44,27 +63,148 @@ def test_normalize_scores_all_equal():
     assert all(v == 0.0 for v in result.values())
 
 
+# ---- selected_indices ----
+
+
+def test_selected_indices_threshold():
+    """Отбираются только кадры со score строго выше порога."""
+    scores = {0: 10.0, 1: 20.0, 2: 5.0, 3: 30.0}
+    assert selected_indices(scores, threshold=15.0, min_interval_frames=0) == [1, 3]
+
+
+def test_selected_indices_min_interval():
+    """При интервале 2 соседние кадры пропускаются: 0 → (1 близко) → 2 → (3 близко)."""
+    scores = {0: 100.0, 1: 90.0, 2: 80.0, 3: 70.0}
+    assert selected_indices(scores, threshold=0.0, min_interval_frames=2) == [0, 2]
+
+
 # ---- select_frames ----
+
 
 def test_select_frames_basic():
     """Три кадра, fps=3 → target=1 кадр → порог между 100 и 200."""
     scores = {0: 0.0, 1: 100.0, 2: 200.0}
-    threshold = select_frames(scores, frame_count=3, fps=3.0, min_interval_frames=0, target_fps=1.0)
+    threshold = select_frames(scores, fps=3.0, min_interval_frames=0, target_fps=1.0)
 
     assert 100.0 < threshold <= 201.0
 
 
 def test_select_frames_min_interval():
-    """Интервал 2 кадра — кадры 0 и 1 слишком близко, только 0 и 2 могут быть вместе."""
+    """Интервал 2 кадра — цель в 3 кадра недостижима, возвращается минимальный порог."""
     scores = {0: 200.0, 1: 100.0, 2: 200.0}
-    threshold = select_frames(scores, frame_count=3, fps=1.0, min_interval_frames=2, target_fps=1.0)
+    threshold = select_frames(scores, fps=1.0, min_interval_frames=2, target_fps=1.0)
 
     assert threshold > 0.0
 
 
 def test_select_frames_single_frame():
-    """Всего один кадр с единственным score — порог равен этому score."""
+    """Всего один кадр — range=0, порог равен этому score."""
     scores = {0: 50.0}
-    threshold = select_frames(scores, frame_count=1, fps=1.0, min_interval_frames=0, target_fps=1.0)
+    threshold = select_frames(scores, fps=1.0, min_interval_frames=0, target_fps=1.0)
 
     assert threshold == 50.0
+
+
+def test_select_frames_meets_target():
+    """Регрессия на off-by-one: должно отобраться ровно target_count кадров, не на 1 меньше."""
+    scores = {i: float(i * 10) for i in range(10)}  # 0,10,...,90
+    # 10 кадров, fps=10, target_fps=2 → target_count = 2
+    threshold = select_frames(scores, fps=10.0, min_interval_frames=0, target_fps=2.0)
+    picked = selected_indices(scores, threshold, min_interval_frames=0)
+
+    assert len(picked) == 2  # прежняя версия дала бы 1
+    assert picked == [8, 9]  # два самых высоких score
+
+
+# ---- load_config ----
+
+
+def test_load_config_defaults_when_missing():
+    """Нет файла конфига → дефолты Config."""
+    cfg = load_config("definitely_nonexistent_config.yaml")
+    assert isinstance(cfg, Config)
+    assert cfg.target_fps == 1.0
+    assert cfg.model_path == "yolo26n-pose.pt"
+    assert cfg.seed == 0
+
+
+def test_load_config_from_file(tmp_path):
+    """Значения из YAML переопределяют дефолты, отсутствующие — остаются дефолтными."""
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("model_path: custom.pt\ntarget_fps: 2.5\nseed: 42\n", encoding="utf-8")
+    cfg = load_config(str(cfg_file))
+    assert cfg.model_path == "custom.pt"
+    assert cfg.target_fps == 2.5
+    assert cfg.seed == 42
+    assert cfg.min_interval_sec == 0.5  # не задано в файле → дефолт
+
+
+# ---- file_sha256 ----
+
+
+def test_file_sha256_matches_hashlib(tmp_path):
+    """Хеш файла совпадает с эталонным из hashlib."""
+    f = tmp_path / "data.bin"
+    payload = b"frame sample miner" * 1000
+    f.write_bytes(payload)
+    assert file_sha256(str(f)) == hashlib.sha256(payload).hexdigest()
+
+
+def test_file_sha256_missing_returns_none():
+    """Нет файла → None (а не исключение)."""
+    assert file_sha256("no_such_file.bin") is None
+
+
+# ---- compute_homography (smoke, без YOLO) ----
+
+
+def _textured_image(seed: int, shift: int = 0) -> np.ndarray:
+    """Текстурированное изображение с фиксированным seed (для детерминизма теста)."""
+    rng = np.random.default_rng(seed)
+    img = rng.integers(0, 256, size=(200, 200, 3), dtype=np.uint8)
+    if shift:
+        img = np.roll(img, shift, axis=1)
+    return img
+
+
+def test_compute_homography_smoke():
+    """compute_homography отрабатывает на синтетике без YOLO: results=[] → маска не нужна."""
+    cfg = Config()
+    orb = cv2.ORB_create(nfeatures=cfg.orb_features)
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+    frame0 = _textured_image(seed=1)
+    h0, kp0, des0 = compute_homography(frame0, [], orb, bf, None, None, cfg)
+    assert h0 is None  # первый кадр — предыдущего нет, гомографии нет
+    assert des0 is not None  # признаки на текстуре найдены
+
+    frame1 = _textured_image(seed=1, shift=5)
+    h1, kp1, des1 = compute_homography(frame1, [], orb, bf, kp0, des0, cfg)
+    assert des1 is not None  # вызов со «вторым» кадром не падает и даёт дескрипторы
+
+
+# ---- детерминизм пайплайна ----
+
+
+def test_pipeline_deterministic():
+    """Одинаковый вход → одинаковый выход на всей цепочке normalize→select→indices."""
+    vis = {0: 1.0, 1: 5.0, 2: 3.0, 3: 9.0}
+    move = {0: 2.0, 1: 1.0, 2: 8.0, 3: 4.0}
+
+    t1 = normalize_scores(vis, move)
+    t2 = normalize_scores(dict(vis), dict(move))
+    assert t1 == t2
+
+    thr1 = select_frames(t1, fps=4.0, min_interval_frames=0, target_fps=1.0)
+    thr2 = select_frames(t2, fps=4.0, min_interval_frames=0, target_fps=1.0)
+    assert thr1 == thr2
+    assert selected_indices(t1, thr1, 0) == selected_indices(t2, thr2, 0)
+
+
+# ---- process_video (guard, без YOLO) ----
+
+
+def test_process_video_missing_file_raises():
+    """Нет файла → VideoProcessingError (а не sys.exit). Модель не нужна — проверка идёт первой."""
+    with pytest.raises(VideoProcessingError):
+        process_video("definitely_no_such_video.mp4", model=None, cfg=Config())

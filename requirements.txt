@@ -1,5 +1,11 @@
-opencv-python>=4.8
-numpy>=1.24
-ultralytics>=8.0
-pytest>=7.0
-pyyaml>=6.0
+# Прямые зависимости с точными версиями (воспроизводимость).
+# Полный список с транзитивными зависимостями — в requirements.lock.txt
+# (сгенерирован через `pip freeze`).
+opencv-python==4.13.0.92
+numpy==2.4.6
+ultralytics==8.4.60
+lap==0.5.13          # нужен для model.track (трекинг); ultralytics ставит его сам при первом запуске
+pyyaml==6.0.3
+
+# dev / тесты
+pytest==9.0.3

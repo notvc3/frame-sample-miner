@@ -4,25 +4,48 @@
 Критерии: visibility (перекрытие точек) + movement (изменение позы).
 """
 
+from __future__ import annotations
+
 import argparse
+import hashlib
+import json
 import logging
 import os
+import random
 import sys
-import json
-from dataclasses import dataclass
-from typing import Optional
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 import yaml
-from ultralytics import YOLO
-from ultralytics.engine.results import Results
+
+# Тяжёлые ML-зависимости (torch/ultralytics) импортируются лениво — внутри
+# __main__ и process_video. Благодаря этому модуль можно импортировать для
+# unit-тестов чистой логики без установки torch (важно для быстрого CI).
+if TYPE_CHECKING:
+    from ultralytics import YOLO
+    from ultralytics.engine.results import Results
 
 logger = logging.getLogger("framesel")
+
+DEFAULT_MODEL = "yolo26n-pose.pt"
+
+
+class VideoProcessingError(Exception):
+    """Ошибка обработки видео.
+
+    Бросается из process_video вместо sys.exit, чтобы функцию можно было
+    переиспользовать как библиотеку и тестировать, а решение о завершении
+    процесса принимал вызывающий код (__main__).
+    """
 
 
 @dataclass
 class Config:
+    model_path: str = DEFAULT_MODEL
     target_fps: float = 1.0
     min_interval_sec: float = 0.5
     visibility_threshold: float = 0.5
@@ -31,24 +54,68 @@ class Config:
     orb_features: int = 300
     ransac_threshold: float = 5.0
     min_matches: int = 10
+    seed: int = 0
 
 
 def load_config(path: str = "config.yaml") -> Config:
     """Загружает настройки из YAML-файла. Если файла нет — возвращает Config по умолчанию."""
     if not os.path.exists(path):
         return Config()
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
+    d = Config()  # дефолты — единый источник истины
     return Config(
-        target_fps=float(raw.get("target_fps", 1.0)),
-        min_interval_sec=float(raw.get("min_interval_sec", 0.5)),
-        visibility_threshold=float(raw.get("visibility_threshold", 0.5)),
-        process_every_n=int(raw.get("process_every_n", 1)),
-        inference_size=tuple(raw.get("inference_size", (1280, 720))),
-        orb_features=int(raw.get("orb_features", 300)),
-        ransac_threshold=float(raw.get("ransac_threshold", 5.0)),
-        min_matches=int(raw.get("min_matches", 10)),
+        model_path=str(raw.get("model_path", d.model_path)),
+        target_fps=float(raw.get("target_fps", d.target_fps)),
+        min_interval_sec=float(raw.get("min_interval_sec", d.min_interval_sec)),
+        visibility_threshold=float(raw.get("visibility_threshold", d.visibility_threshold)),
+        process_every_n=int(raw.get("process_every_n", d.process_every_n)),
+        inference_size=tuple(raw.get("inference_size", d.inference_size)),
+        orb_features=int(raw.get("orb_features", d.orb_features)),
+        ransac_threshold=float(raw.get("ransac_threshold", d.ransac_threshold)),
+        min_matches=int(raw.get("min_matches", d.min_matches)),
+        seed=int(raw.get("seed", d.seed)),
     )
+
+
+def set_seed(seed: int) -> None:
+    """Фиксирует seed для воспроизводимости (random, numpy, torch — если установлен)."""
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        # warn_only=True: не падать, если для какой-то операции нет
+        # детерминированной реализации, только предупредить.
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except Exception:  # noqa: BLE001 — torch необязателен для unit-тестов
+        pass
+
+
+def file_sha256(path: str) -> str | None:
+    """SHA-256 файла (или None, если файла нет). Нужен для версионирования артефактов."""
+    if not os.path.exists(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _library_versions() -> dict[str, str]:
+    """Версии ключевых библиотек — для записи в run_info.json (воспроизводимость)."""
+    versions = {"opencv": cv2.__version__, "numpy": np.__version__}
+    for name in ("ultralytics", "torch"):
+        try:
+            module = __import__(name)
+            versions[name] = module.__version__
+        except Exception:  # noqa: BLE001 — библиотеки опциональны
+            pass
+    return versions
 
 
 def compute_homography(
@@ -56,10 +123,10 @@ def compute_homography(
     results: list[Results],
     orb: cv2.ORB,
     bf: cv2.BFMatcher,
-    prev_kp: Optional[tuple],
-    prev_des: Optional[np.ndarray],
+    prev_kp: tuple | None,
+    prev_des: np.ndarray | None,
     cfg: Config,
-) -> tuple[Optional[np.ndarray], tuple, Optional[np.ndarray]]:
+) -> tuple[np.ndarray | None, tuple, np.ndarray | None]:
     """Вычисляет гомографию текущего кадра → предыдущий (компенсация движения камеры)."""
     mask_roi = np.ones(frame_small.shape[:2], dtype=np.uint8) * 255
     for r in results:
@@ -86,7 +153,7 @@ def compute_homography(
 
 def score_frame(
     results: list[Results],
-    H_inv: Optional[np.ndarray],
+    H_inv: np.ndarray | None,
     sw: int,
     sh: int,
     prev_landmarks: dict[int, np.ndarray],
@@ -155,31 +222,55 @@ def normalize_scores(
     return total_scores
 
 
+def selected_indices(
+    total_scores: dict[int, float],
+    threshold: float,
+    min_interval_frames: int,
+) -> list[int]:
+    """Индексы кадров со score строго выше порога и с соблюдением мин. интервала.
+
+    Единый источник правды для отбора: им пользуются и select_frames (подбор
+    порога), и save_frames (сохранение) — так подсчёт и сохранение не разъезжаются.
+    """
+    result: list[int] = []
+    last_selected = -min_interval_frames - 1
+    for idx in sorted(total_scores):
+        if total_scores[idx] > threshold and (idx - last_selected) >= min_interval_frames:
+            result.append(idx)
+            last_selected = idx
+    return result
+
+
 def select_frames(
     total_scores: dict[int, float],
-    frame_count: int,
     fps: float,
     min_interval_frames: int,
     target_fps: float,
 ) -> float:
-    """Подбирает порог, чтобы отобрать ~target_fps кадров/сек с учетом min интервала."""
+    """Подбирает порог score под целевую частоту ~target_fps кадров/сек.
+
+    Идёт от низкого порога (много кадров) к высокому (мало) и возвращает
+    наибольший порог, при котором отобранных кадров всё ещё >= target_count.
+    Так фактическое число кадров оказывается ближайшим к целевому сверху
+    (прежняя версия возвращала порог на один шаг дальше и отбирала на 1 меньше).
+    Если цель недостижима (мешает min-интервал) — возвращает минимальный порог,
+    т.е. максимально возможное число кадров.
+    """
     target_count = max(int((len(total_scores) / fps) * target_fps), 1)
     score_min = min(total_scores.values())
     score_max = max(total_scores.values())
     step = (score_max - score_min) / 1000
-    threshold = score_min + step
+    if step == 0:
+        # Все score одинаковы — порог равен значению (отбирать нечего/всё равноценно).
+        return score_min
 
+    threshold = score_min + step
+    best = threshold
     for _ in range(2000):
-        current_count = 0
-        last_selected = -min_interval_frames - 1
-        for idx in range(frame_count):
-            if idx not in total_scores:
-                continue
-            if total_scores[idx] > threshold and (idx - last_selected) >= min_interval_frames:
-                current_count += 1
-                last_selected = idx
-        if current_count < target_count:
-            return threshold
+        count = len(selected_indices(total_scores, threshold, min_interval_frames))
+        if count < target_count:
+            return best
+        best = threshold
         threshold += step
 
     raise RuntimeError(
@@ -195,23 +286,32 @@ def save_frames(
     output_dir: str,
     min_interval_frames: int,
 ) -> list[int]:
-    """Сохраняет кадры, прошедшие порог, в output_dir."""
-    os.makedirs(output_dir, exist_ok=True)
-    last_selected = -min_interval_frames - 1
-    saved = []
+    """Сохраняет отобранные кадры в output_dir, читая видео последовательно.
 
-    for idx in sorted(total_scores):
-        if total_scores[idx] <= threshold:
-            continue
-        if idx - last_selected < min_interval_frames:
-            continue
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+    Раньше для каждого кадра делался cap.set(POS_FRAMES, idx) + read() —
+    случайный seek по видео медленный. Теперь читаем подряд до последнего
+    нужного кадра и сохраняем только попавшие в выборку.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    wanted = selected_indices(total_scores, threshold, min_interval_frames)
+    if not wanted:
+        return []
+
+    wanted_set = set(wanted)
+    max_idx = wanted[-1]
+    saved: list[int] = []
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    idx = 0
+    while idx <= max_idx:
         ret, frame = cap.read()
-        if ret:
+        if not ret:
+            break
+        if idx in wanted_set:
             path = os.path.join(output_dir, f"frame_{idx:06d}.jpg")
             cv2.imwrite(path, frame)
             saved.append(idx)
-        last_selected = idx
+        idx += 1
 
     return saved
 
@@ -237,108 +337,221 @@ def save_json(
             json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def write_run_manifest(
+    base_dir: str,
+    video_path: str,
+    cfg: Config,
+    fps: float,
+    total_frames: int,
+    frames_processed: int,
+    total_scores: dict[int, float],
+    threshold: float,
+    saved_indices: list[int],
+    elapsed_sec: float,
+    started_at: str,
+) -> None:
+    """Пишет run_info.json — лёгкий трекинг эксперимента без внешних зависимостей.
+
+    Фиксирует параметры запуска, версии библиотек, хеш модели и метрики, чтобы
+    запуск можно было воспроизвести и сравнить с другими.
+    """
+    os.makedirs(base_dir, exist_ok=True)
+    scores = list(total_scores.values())
+    manifest = {
+        "started_at": started_at,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "video": {
+            "path": video_path,
+            "size_bytes": os.path.getsize(video_path) if os.path.exists(video_path) else None,
+            "fps": fps,
+            "total_frames": total_frames,
+        },
+        "model": {
+            "path": cfg.model_path,
+            "sha256": file_sha256(cfg.model_path),
+        },
+        "config": asdict(cfg),
+        "library_versions": _library_versions(),
+        "metrics": {
+            "frames_processed": frames_processed,
+            "frames_selected": len(saved_indices),
+            "threshold": threshold,
+            "score_min": min(scores) if scores else None,
+            "score_max": max(scores) if scores else None,
+            "score_mean": float(np.mean(scores)) if scores else None,
+        },
+    }
+    with open(os.path.join(base_dir, "run_info.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+
 def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
-    """Обрабатывает одно видео: читает кадры, считает scores, отбирает и сохраняет."""
+    """Обрабатывает одно видео: читает кадры, считает scores, отбирает и сохраняет.
+
+    Бросает VideoProcessingError при проблемах с входными данными (вместо sys.exit).
+    """
     if not os.path.exists(video_path):
-        logger.error("Файл не найден: %s", video_path)
-        sys.exit(1)
+        raise VideoProcessingError(f"Файл не найден: {video_path}")
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
 
     base_name = os.path.splitext(video_path)[0]
     output_dir = os.path.join(base_name, "selected_frames")
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        logger.error("Не удалось открыть видео: %s", video_path)
-        sys.exit(1)
+        raise VideoProcessingError(f"Не удалось открыть видео: {video_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    if fps <= 0:
-        fps = 25.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if total_frames <= 0:
-        logger.error("Видео не содержит кадров: %s", video_path)
-        sys.exit(1)
-    min_interval_frames = int(cfg.min_interval_sec * fps)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        if fps <= 0:
+            fps = 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            raise VideoProcessingError(f"Видео не содержит кадров: {video_path}")
+        min_interval_frames = int(cfg.min_interval_sec * fps)
 
-    orb = cv2.ORB_create(nfeatures=cfg.orb_features)
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-    prev_kp, prev_des = None, None
-    prev_landmarks: dict[int, np.ndarray] = {}
-    vis_scores: dict[int, float] = {}
-    move_scores: dict[int, float] = {}
-    sw, sh = cfg.inference_size
+        if cfg.process_every_n > 1:
+            logger.warning(
+                "process_every_n=%d: прореживание кадров ломает ассоциацию треков "
+                "(model.track ожидает непрерывную последовательность), move_score "
+                "может быть неточным",
+                cfg.process_every_n,
+            )
 
-    frame_count = 0
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if frame_count % cfg.process_every_n != 0:
+        orb = cv2.ORB_create(nfeatures=cfg.orb_features)
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        prev_kp, prev_des = None, None
+        prev_landmarks: dict[int, np.ndarray] = {}
+        vis_scores: dict[int, float] = {}
+        move_scores: dict[int, float] = {}
+        sw, sh = cfg.inference_size
+
+        frame_count = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_count % cfg.process_every_n != 0:
+                frame_count += 1
+                continue
+
+            if frame_count % 10 == 0:
+                logger.info("Обработка кадра %d / %d", frame_count, total_frames)
+
+            frame_small = cv2.resize(frame, cfg.inference_size)
+            results = model.track(frame_small, persist=True, verbose=False)
+
+            H_inv, prev_kp, prev_des = compute_homography(
+                frame_small, results, orb, bf, prev_kp, prev_des, cfg
+            )
+            vis_score, move_score, _, new_landmarks = score_frame(
+                results, H_inv, sw, sh, prev_landmarks, cfg
+            )
+            prev_landmarks.update(new_landmarks)
+
+            vis_scores[frame_count] = vis_score
+            move_scores[frame_count] = move_score
             frame_count += 1
-            continue
 
-        if frame_count % 10 == 0:
-            logger.info("\rОбработка кадра %d / %d", frame_count, total_frames)
+        total_scores = normalize_scores(vis_scores, move_scores)
+        if not total_scores:
+            raise VideoProcessingError(
+                "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
+            )
 
-        frame_small = cv2.resize(frame, cfg.inference_size)
-        results = model.track(frame_small, persist=True, verbose=False)
+        logger.info("Отбор кадров")
+        threshold = select_frames(total_scores, fps, min_interval_frames, cfg.target_fps)
 
-        H_inv, prev_kp, prev_des = compute_homography(
-            frame_small, results, orb, bf, prev_kp, prev_des, cfg
-        )
-        vis_score, move_score, _, new_landmarks = score_frame(
-            results, H_inv, sw, sh, prev_landmarks, cfg
-        )
-        prev_landmarks.update(new_landmarks)
-
-        vis_scores[frame_count] = vis_score
-        move_scores[frame_count] = move_score
-        frame_count += 1
-
-    total_scores = normalize_scores(vis_scores, move_scores)
-
-    if not total_scores:
-        logger.error("Не удалось обработать ни одного кадра (YOLO не нашёл людей?)")
-        sys.exit(1)
-
-    logger.info("Отбор кадров")
-    threshold = select_frames(
-        total_scores, frame_count, fps, min_interval_frames, cfg.target_fps
-    )
-
-    logger.info("Сохранение")
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-    saved_indices = save_frames(cap, total_scores, threshold, output_dir, min_interval_frames)
-    cap.release()
+        logger.info("Сохранение")
+        saved_indices = save_frames(cap, total_scores, threshold, output_dir, min_interval_frames)
+    finally:
+        cap.release()
 
     save_json(base_name, saved_indices, vis_scores, move_scores, total_scores)
+    write_run_manifest(
+        base_name,
+        video_path,
+        cfg,
+        fps,
+        total_frames,
+        frame_count,
+        total_scores,
+        threshold,
+        saved_indices,
+        time.perf_counter() - t0,
+        started_at,
+    )
 
     logger.info("Отобрано кадров: %d / %d", len(saved_indices), frame_count)
+
+
+def build_arg_parser(cfg: Config) -> argparse.ArgumentParser:
+    """CLI-парсер. Дефолты берутся из cfg (config.yaml), флаги их переопределяют."""
+    parser = argparse.ArgumentParser(
+        description="Отбор ключевых кадров из видео с компенсацией движения камеры"
+    )
+    parser.add_argument("video", help="путь к видеофайлу")
+    parser.add_argument(
+        "--model",
+        default=cfg.model_path,
+        help=f"путь к весам YOLO-pose (default: {cfg.model_path})",
+    )
+    parser.add_argument(
+        "--target-fps",
+        type=float,
+        default=cfg.target_fps,
+        help=f"целевая частота кадров (default: {cfg.target_fps})",
+    )
+    parser.add_argument(
+        "--min-interval",
+        type=float,
+        default=cfg.min_interval_sec,
+        help=f"мин. интервал между кадрами, сек (default: {cfg.min_interval_sec})",
+    )
+    parser.add_argument(
+        "--process-every",
+        type=int,
+        default=cfg.process_every_n,
+        help=f"обрабатывать каждый N-й кадр (default: {cfg.process_every_n})",
+    )
+    parser.add_argument(
+        "--orb-features",
+        type=int,
+        default=cfg.orb_features,
+        help=f"число ORB-фич (default: {cfg.orb_features})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=cfg.seed,
+        help=f"seed для воспроизводимости (default: {cfg.seed})",
+    )
+    return parser
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     cfg = load_config()
+    args = build_arg_parser(cfg).parse_args()
 
-    parser = argparse.ArgumentParser(
-        description="Отбор ключевых кадров из видео с компенсацией движения камеры"
-    )
-    parser.add_argument("video", help="путь к видеофайлу")
-    parser.add_argument("--target-fps", type=float, default=cfg.target_fps,
-                        help=f"целевая частота кадров (default: {cfg.target_fps})")
-    parser.add_argument("--min-interval", type=float, default=cfg.min_interval_sec,
-                        help=f"минимальный интервал между кадрами в секундах (default: {cfg.min_interval_sec})")
-    parser.add_argument("--process-every", type=int, default=cfg.process_every_n,
-                        help=f"обрабатывать каждый N-й кадр (default: {cfg.process_every_n})")
-    parser.add_argument("--orb-features", type=int, default=cfg.orb_features,
-                        help=f"число ORB-фич (default: {cfg.orb_features})")
-    args = parser.parse_args()
-
+    cfg.model_path = args.model
     cfg.target_fps = args.target_fps
     cfg.min_interval_sec = args.min_interval
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
+    cfg.seed = args.seed
 
-    model = YOLO("yolov8n-pose.pt")
-    process_video(args.video, model, cfg)
+    set_seed(cfg.seed)
+
+    from ultralytics import YOLO
+
+    model = YOLO(cfg.model_path)
+
+    try:
+        process_video(args.video, model, cfg)
+    except VideoProcessingError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)

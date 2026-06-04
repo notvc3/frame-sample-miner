@@ -18,3 +18,7 @@ vids/
 # --- Системные файлы ОС ---
 .DS_Store
 Thumbs.db
+
+# --- Артефакты IDE ---
+.vscode/
+.idea/

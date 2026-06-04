@@ -1,0 +1,12 @@
+{
+  "_comment": "Зафиксированные веса моделей: имя, хеш и источник. Аналог lock-файла для артефактов ML. Фактический sha256 пишется в run_info.json при каждом запуске — сверяйте с этим файлом.",
+  "models": [
+    {
+      "name": "yolo26n-pose.pt",
+      "task": "pose",
+      "sha256": "eb3bb8268828aeaf515cec23a4bfafd793944a86fe9af94ba7823609c14522a9",
+      "size_bytes": 7878574,
+      "source_url": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-pose.pt"
+    }
+  ]
+}

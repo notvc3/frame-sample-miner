@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install ruff==0.15.16
+      - name: Lint
+        run: ruff check .
+      - name: Format check
+        run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Тяжёлые ML-зависимости (torch/ultralytics) импортируются лениво,
+      # поэтому unit-тесты чистой логики гоняем на лёгком наборе — CI быстрый.
+      - name: Install test deps
+        run: pip install numpy opencv-python-headless pyyaml pytest
+      - name: Run tests
+        run: pytest -v
