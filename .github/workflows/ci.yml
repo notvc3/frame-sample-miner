@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install ruff
         run: pip install ruff==0.15.16
       - name: Lint
@@ -25,10 +25,12 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       # Тяжёлые ML-зависимости (torch/ultralytics) импортируются лениво,
       # поэтому unit-тесты чистой логики гоняем на лёгком наборе — CI быстрый.
+      # opencv-python-headless закреплён на ту же версию, что в requirements.txt /
+      # requirements.lock.txt (единый источник истины по версии OpenCV).
       - name: Install test deps
-        run: pip install numpy opencv-python-headless pyyaml pytest
+        run: pip install numpy opencv-python-headless==4.13.0.92 pyyaml pytest
       - name: Run tests
         run: pytest -v

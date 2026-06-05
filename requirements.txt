@@ -1,7 +1,7 @@
 # Прямые зависимости с точными версиями (воспроизводимость).
 # Полный список с транзитивными зависимостями — в requirements.lock.txt
 # (сгенерирован через `pip freeze`).
-opencv-python==4.13.0.92
+opencv-python-headless==4.13.0.92
 numpy==2.4.6
 ultralytics==8.4.60
 lap==0.5.13          # нужен для model.track (трекинг); ultralytics ставит его сам при первом запуске

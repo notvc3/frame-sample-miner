@@ -33,6 +33,12 @@ logger = logging.getLogger("framesel")
 
 DEFAULT_MODEL = "yolo26n-pose.pt"
 
+# Максимальный интервал между обрабатываемыми кадрами (сек), при котором ещё можно
+# доверять ассоциации треков и move_score. Эмпирическое правило большого пальца для
+# спокойного движения человека (промышленные рабочие): дальше этого порога треки
+# (model.track) начинают «скакать» по ID и move_score становится ненадёжным.
+MAX_SAMPLE_INTERVAL_SEC = 0.2
+
 
 class VideoProcessingError(Exception):
     """Ошибка обработки видео.
@@ -137,7 +143,9 @@ def compute_homography(
 
     kp_curr, des_curr = orb.detectAndCompute(frame_small, mask_roi)
 
-    H_inv = None
+    # H_to_prev отображает точки текущего кадра → предыдущий (forward-трансформ
+    # для стабилизации поз). findHomography(dst→src) даёт именно это отображение.
+    H_to_prev = None
     if prev_des is not None and des_curr is not None and len(des_curr) > 0:
         matches = bf.match(prev_des, des_curr)
         matches = sorted(matches, key=lambda x: x.distance)
@@ -146,14 +154,14 @@ def compute_homography(
             dst_pts = np.float32([kp_curr[m.trainIdx].pt for m in matches])
             H, _ = cv2.findHomography(dst_pts, src_pts, cv2.RANSAC, cfg.ransac_threshold)
             if H is not None:
-                H_inv = H
+                H_to_prev = H
 
-    return H_inv, kp_curr, des_curr
+    return H_to_prev, kp_curr, des_curr
 
 
 def score_frame(
     results: list[Results],
-    H_inv: np.ndarray | None,
+    H_to_prev: np.ndarray | None,
     sw: int,
     sh: int,
     prev_landmarks: dict[int, np.ndarray],
@@ -178,9 +186,9 @@ def score_frame(
             person_raw = kpts[i]
             person_raw_norm = (person_raw / [sw, sh]).astype(np.float32)
 
-            if H_inv is not None:
+            if H_to_prev is not None:
                 person_px = person_raw.reshape(1, -1, 2)
-                person_stab = cv2.perspectiveTransform(person_px, H_inv)
+                person_stab = cv2.perspectiveTransform(person_px, H_to_prev)
                 person_stab_norm = (person_stab.reshape(-1, 2) / [sw, sh]).astype(np.float32)
             else:
                 person_stab_norm = person_raw_norm
@@ -227,15 +235,17 @@ def selected_indices(
     threshold: float,
     min_interval_frames: int,
 ) -> list[int]:
-    """Индексы кадров со score строго выше порога и с соблюдением мин. интервала.
+    """Индексы кадров со score не ниже порога и с соблюдением мин. интервала.
 
-    Единый источник правды для отбора: им пользуются и select_frames (подбор
-    порога), и save_frames (сохранение) — так подсчёт и сохранение не разъезжаются.
+    Сравнение инклюзивное (>=): иначе при равных score (или одном кадре) порог,
+    равный значению score, не отобрал бы ни одного кадра. Единый источник правды
+    для отбора: им пользуются и select_frames (подбор порога), и save_frames
+    (сохранение) — так подсчёт и сохранение не разъезжаются.
     """
     result: list[int] = []
     last_selected = -min_interval_frames - 1
     for idx in sorted(total_scores):
-        if total_scores[idx] > threshold and (idx - last_selected) >= min_interval_frames:
+        if total_scores[idx] >= threshold and (idx - last_selected) >= min_interval_frames:
             result.append(idx)
             last_selected = idx
     return result
@@ -246,6 +256,7 @@ def select_frames(
     fps: float,
     min_interval_frames: int,
     target_fps: float,
+    total_frames: int,
 ) -> float:
     """Подбирает порог score под целевую частоту ~target_fps кадров/сек.
 
@@ -255,18 +266,26 @@ def select_frames(
     (прежняя версия возвращала порог на один шаг дальше и отбирала на 1 меньше).
     Если цель недостижима (мешает min-интервал) — возвращает минимальный порог,
     т.е. максимально возможное число кадров.
+
+    target_count считается от РЕАЛЬНОЙ длительности видео (total_frames/fps), а не
+    от числа обработанных score: при process_every_n>1 в total_scores попадает
+    меньше кадров, и len(total_scores)/fps занижало бы длительность в N раз.
     """
-    target_count = max(int((len(total_scores) / fps) * target_fps), 1)
+    target_count = max(int((total_frames / fps) * target_fps), 1)
     score_min = min(total_scores.values())
     score_max = max(total_scores.values())
     step = (score_max - score_min) / 1000
     if step == 0:
-        # Все score одинаковы — порог равен значению (отбирать нечего/всё равноценно).
+        # Все score одинаковы — порог равен значению; при инклюзивном (>=)
+        # сравнении в selected_indices это отбирает кадры (не пустое множество).
         return score_min
 
-    threshold = score_min + step
+    # Старт с score_min: при инклюзивном (>=) сравнении это делает кадр с
+    # минимальным score отбираемым, когда цель этого требует (раньше старт был
+    # score_min+step и глобальный минимум не мог попасть в выборку).
+    threshold = score_min
     best = threshold
-    for _ in range(2000):
+    for _ in range(2001):
         count = len(selected_indices(total_scores, threshold, min_interval_frames))
         if count < target_count:
             return best
@@ -274,7 +293,7 @@ def select_frames(
         threshold += step
 
     raise RuntimeError(
-        f"Не удалось подобрать порог за 2000 итераций "
+        f"Не удалось подобрать порог за 2001 итераций "
         f"(target={target_count}, range=[{score_min:.1f}, {score_max:.1f}])"
     )
 
@@ -412,11 +431,16 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             raise VideoProcessingError(f"Видео не содержит кадров: {video_path}")
         min_interval_frames = int(cfg.min_interval_sec * fps)
 
-        if cfg.process_every_n > 1:
+        sample_interval_sec = cfg.process_every_n / fps
+        if sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
             logger.warning(
-                "process_every_n=%d: прореживание кадров ломает ассоциацию треков "
-                "(model.track ожидает непрерывную последовательность), move_score "
-                "может быть неточным",
+                "Интервал между обрабатываемыми кадрами %.3f с > порога %.3f с "
+                "(fps=%.1f, process_every_n=%d): при таком интервале ассоциация треков "
+                "(model.track) деградирует и move_score может быть неточным. "
+                "Причина — низкий fps видео и/или process_every_n>1",
+                sample_interval_sec,
+                MAX_SAMPLE_INTERVAL_SEC,
+                fps,
                 cfg.process_every_n,
             )
 
@@ -428,7 +452,8 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
         move_scores: dict[int, float] = {}
         sw, sh = cfg.inference_size
 
-        frame_count = 0
+        frame_count = 0  # все прочитанные кадры (включая пропущенные)
+        frames_scored = 0  # только реально обработанные (заскоренные) кадры
         while cap.isOpened():
             ret, frame = cap.read()
             if not ret:
@@ -443,16 +468,17 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             frame_small = cv2.resize(frame, cfg.inference_size)
             results = model.track(frame_small, persist=True, verbose=False)
 
-            H_inv, prev_kp, prev_des = compute_homography(
+            H_to_prev, prev_kp, prev_des = compute_homography(
                 frame_small, results, orb, bf, prev_kp, prev_des, cfg
             )
             vis_score, move_score, _, new_landmarks = score_frame(
-                results, H_inv, sw, sh, prev_landmarks, cfg
+                results, H_to_prev, sw, sh, prev_landmarks, cfg
             )
             prev_landmarks.update(new_landmarks)
 
             vis_scores[frame_count] = vis_score
             move_scores[frame_count] = move_score
+            frames_scored += 1
             frame_count += 1
 
         total_scores = normalize_scores(vis_scores, move_scores)
@@ -462,7 +488,9 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             )
 
         logger.info("Отбор кадров")
-        threshold = select_frames(total_scores, fps, min_interval_frames, cfg.target_fps)
+        threshold = select_frames(
+            total_scores, fps, min_interval_frames, cfg.target_fps, total_frames
+        )
 
         logger.info("Сохранение")
         saved_indices = save_frames(cap, total_scores, threshold, output_dir, min_interval_frames)
@@ -476,7 +504,7 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
         cfg,
         fps,
         total_frames,
-        frame_count,
+        frames_scored,
         total_scores,
         threshold,
         saved_indices,
@@ -484,7 +512,7 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
         started_at,
     )
 
-    logger.info("Отобрано кадров: %d / %d", len(saved_indices), frame_count)
+    logger.info("Отобрано кадров: %d / %d обработано", len(saved_indices), frames_scored)
 
 
 def build_arg_parser(cfg: Config) -> argparse.ArgumentParser:

@@ -1,5 +1,7 @@
 [tool.ruff]
 line-length = 100
+# Намеренно py310: код совместим с Python 3.10+ (нижняя граница синтаксиса для
+# pyupgrade/линтера). Тестируется и пинуется лок-файл под Python 3.14 (см. CI).
 target-version = "py310"
 
 [tool.ruff.lint]

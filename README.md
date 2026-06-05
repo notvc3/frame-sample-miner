@@ -105,6 +105,12 @@ python batch.py
 
 - **Точные версии**: `requirements.txt` фиксирует прямые зависимости через `==`,
   `requirements.lock.txt` (`pip freeze`) — полный список с транзитивными.
+  Lock-файл закреплён под **Python 3.14** (версия CI и разработки). Регенерация:
+  ```bash
+  python3.14 -m venv venv && source venv/bin/activate
+  pip install -r requirements.txt && pip freeze > requirements.lock.txt
+  ```
+  (требует установки torch/ultralytics — несколько ГБ).
 - **Seed**: `seed` в конфиге / `--seed` фиксирует random / numpy / torch.
 - **Версионирование модели**: `models.lock.json` хранит SHA-256 и источник весов;
   фактический хеш пишется в `run_info.json` при каждом запуске.
@@ -140,6 +146,6 @@ pytest test_framesel.py -v
 
 ## Зависимости
 
-- Python ≥ 3.10
-- OpenCV, NumPy, PyTorch, Ultralytics YOLO
+- Python 3.14 (тестируемая и поддерживаемая версия; код совместим с 3.10+)
+- OpenCV (headless), NumPy, PyTorch, Ultralytics YOLO
 - pytest, ruff (для разработки)

@@ -23,6 +23,7 @@ from framesel import (
     load_config,
     normalize_scores,
     process_video,
+    save_frames,
     select_frames,
     selected_indices,
 )
@@ -84,7 +85,9 @@ def test_selected_indices_min_interval():
 def test_select_frames_basic():
     """Три кадра, fps=3 → target=1 кадр → порог между 100 и 200."""
     scores = {0: 0.0, 1: 100.0, 2: 200.0}
-    threshold = select_frames(scores, fps=3.0, min_interval_frames=0, target_fps=1.0)
+    threshold = select_frames(
+        scores, fps=3.0, min_interval_frames=0, target_fps=1.0, total_frames=3
+    )
 
     assert 100.0 < threshold <= 201.0
 
@@ -92,7 +95,9 @@ def test_select_frames_basic():
 def test_select_frames_min_interval():
     """Интервал 2 кадра — цель в 3 кадра недостижима, возвращается минимальный порог."""
     scores = {0: 200.0, 1: 100.0, 2: 200.0}
-    threshold = select_frames(scores, fps=1.0, min_interval_frames=2, target_fps=1.0)
+    threshold = select_frames(
+        scores, fps=1.0, min_interval_frames=2, target_fps=1.0, total_frames=3
+    )
 
     assert threshold > 0.0
 
@@ -100,7 +105,9 @@ def test_select_frames_min_interval():
 def test_select_frames_single_frame():
     """Всего один кадр — range=0, порог равен этому score."""
     scores = {0: 50.0}
-    threshold = select_frames(scores, fps=1.0, min_interval_frames=0, target_fps=1.0)
+    threshold = select_frames(
+        scores, fps=1.0, min_interval_frames=0, target_fps=1.0, total_frames=1
+    )
 
     assert threshold == 50.0
 
@@ -109,11 +116,73 @@ def test_select_frames_meets_target():
     """Регрессия на off-by-one: должно отобраться ровно target_count кадров, не на 1 меньше."""
     scores = {i: float(i * 10) for i in range(10)}  # 0,10,...,90
     # 10 кадров, fps=10, target_fps=2 → target_count = 2
-    threshold = select_frames(scores, fps=10.0, min_interval_frames=0, target_fps=2.0)
+    threshold = select_frames(
+        scores, fps=10.0, min_interval_frames=0, target_fps=2.0, total_frames=10
+    )
     picked = selected_indices(scores, threshold, min_interval_frames=0)
 
     assert len(picked) == 2  # прежняя версия дала бы 1
     assert picked == [8, 9]  # два самых высоких score
+
+
+def test_select_frames_all_equal_selects_nonempty():
+    """Регрессия (FIX 1): при равных score отбор НЕ должен быть пустым."""
+    scores = {0: 7.0, 1: 7.0, 2: 7.0}
+    threshold = select_frames(
+        scores, fps=3.0, min_interval_frames=0, target_fps=1.0, total_frames=3
+    )
+    picked = selected_indices(scores, threshold, min_interval_frames=0)
+    assert picked, "при равных score должен отбираться хотя бы один кадр"
+
+
+def test_select_frames_single_frame_selects_it():
+    """Регрессия (FIX 1): единственный кадр должен отбираться (не ноль)."""
+    scores = {0: 50.0}
+    threshold = select_frames(
+        scores, fps=1.0, min_interval_frames=0, target_fps=1.0, total_frames=1
+    )
+    picked = selected_indices(scores, threshold, min_interval_frames=0)
+    assert picked == [0]
+
+
+def test_select_frames_lowest_frame_selectable():
+    """Регрессия (FIX 2): кадр с глобально минимальным score должен быть отбираем."""
+    scores = {0: 10.0, 1: 20.0, 2: 30.0}
+    # target = все 3 кадра → порог должен опуститься до минимума и включить кадр 0
+    threshold = select_frames(
+        scores, fps=1.0, min_interval_frames=0, target_fps=3.0, total_frames=3
+    )
+    picked = selected_indices(scores, threshold, min_interval_frames=0)
+    assert 0 in picked
+
+
+def test_save_frames_nonempty_on_equal_scores(tmp_path):
+    """Регрессия (FIX 1): при равных score save_frames должен сохранить кадры, не ноль.
+
+    Раньше select_frames возвращал score_min, а selected_indices сравнивал строго
+    (>), поэтому при равных score сохранялось 0 кадров.
+    """
+    video_path = tmp_path / "clip.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(video_path), fourcc, 5.0, (32, 32))
+    if not writer.isOpened():
+        pytest.skip("кодек mp4v недоступен в этом окружении")
+    for _ in range(5):
+        writer.write(np.zeros((32, 32, 3), dtype=np.uint8))
+    writer.release()
+
+    scores = {0: 7.0, 1: 7.0, 2: 7.0, 3: 7.0, 4: 7.0}
+    threshold = select_frames(
+        scores, fps=5.0, min_interval_frames=0, target_fps=1.0, total_frames=5
+    )
+
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        saved = save_frames(cap, scores, threshold, str(tmp_path / "out"), min_interval_frames=0)
+    finally:
+        cap.release()
+
+    assert saved, "при равных score должен сохраняться хотя бы один кадр"
 
 
 # ---- load_config ----
@@ -195,8 +264,8 @@ def test_pipeline_deterministic():
     t2 = normalize_scores(dict(vis), dict(move))
     assert t1 == t2
 
-    thr1 = select_frames(t1, fps=4.0, min_interval_frames=0, target_fps=1.0)
-    thr2 = select_frames(t2, fps=4.0, min_interval_frames=0, target_fps=1.0)
+    thr1 = select_frames(t1, fps=4.0, min_interval_frames=0, target_fps=1.0, total_frames=4)
+    thr2 = select_frames(t2, fps=4.0, min_interval_frames=0, target_fps=1.0, total_frames=4)
     assert thr1 == thr2
     assert selected_indices(t1, thr1, 0) == selected_indices(t2, thr2, 0)
 
