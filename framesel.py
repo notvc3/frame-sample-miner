@@ -166,11 +166,10 @@ def score_frame(
     sh: int,
     prev_landmarks: dict[int, np.ndarray],
     cfg: Config,
-) -> tuple[float, float, dict[int, np.ndarray], dict[int, np.ndarray]]:
+) -> tuple[float, float, dict[int, np.ndarray]]:
     """Вычисляет vis_score и move_score для одного кадра."""
     vis_score = 0.0
     move_score = 0.0
-    curr_tracks: dict[int, np.ndarray] = {}
     new_landmarks: dict[int, np.ndarray] = {}
 
     for r in results:
@@ -193,8 +192,6 @@ def score_frame(
             else:
                 person_stab_norm = person_raw_norm
 
-            curr_tracks[tid] = person_stab_norm
-
             if r.keypoints.conf is not None:
                 confs = r.keypoints.conf.cpu().numpy()[i]
                 for conf in confs:
@@ -207,7 +204,7 @@ def score_frame(
 
             new_landmarks[tid] = person_raw_norm
 
-    return vis_score, move_score, curr_tracks, new_landmarks
+    return vis_score, move_score, new_landmarks
 
 
 def normalize_scores(
@@ -237,10 +234,9 @@ def selected_indices(
 ) -> list[int]:
     """Индексы кадров со score не ниже порога и с соблюдением мин. интервала.
 
-    Сравнение инклюзивное (>=): иначе при равных score (или одном кадре) порог,
-    равный значению score, не отобрал бы ни одного кадра. Единый источник правды
-    для отбора: им пользуются и select_frames (подбор порога), и save_frames
-    (сохранение) — так подсчёт и сохранение не разъезжаются.
+    Сравнение инклюзивное (>=), чтобы при равных score порог не отбросил все
+    кадры. Один и тот же критерий используют и select_frames (подбор порога), и
+    save_frames (сохранение), чтобы подсчёт и сохранение не разъезжались.
     """
     result: list[int] = []
     last_selected = -min_interval_frames - 1
@@ -260,29 +256,25 @@ def select_frames(
 ) -> float:
     """Подбирает порог score под целевую частоту ~target_fps кадров/сек.
 
-    Идёт от низкого порога (много кадров) к высокому (мало) и возвращает
-    наибольший порог, при котором отобранных кадров всё ещё >= target_count.
-    Так фактическое число кадров оказывается ближайшим к целевому сверху
-    (прежняя версия возвращала порог на один шаг дальше и отбирала на 1 меньше).
-    Если цель недостижима (мешает min-интервал) — возвращает минимальный порог,
-    т.е. максимально возможное число кадров.
+    Идёт от низкого порога к высокому и возвращает наибольший порог, при котором
+    отобранных кадров всё ещё >= target_count, — так фактическое число кадров
+    оказывается ближайшим к целевому сверху. Если цель недостижима из-за
+    min-интервала, возвращает минимальный порог (максимум кадров).
 
-    target_count считается от РЕАЛЬНОЙ длительности видео (total_frames/fps), а не
-    от числа обработанных score: при process_every_n>1 в total_scores попадает
-    меньше кадров, и len(total_scores)/fps занижало бы длительность в N раз.
+    target_count считается от реальной длительности видео (total_frames/fps): при
+    process_every_n>1 в total_scores попадает меньше кадров, и len(total_scores)/fps
+    занижало бы длительность.
     """
     target_count = max(int((total_frames / fps) * target_fps), 1)
     score_min = min(total_scores.values())
     score_max = max(total_scores.values())
     step = (score_max - score_min) / 1000
     if step == 0:
-        # Все score одинаковы — порог равен значению; при инклюзивном (>=)
-        # сравнении в selected_indices это отбирает кадры (не пустое множество).
+        # Все score одинаковы — порог равен значению (инклюзивный >= всё равно
+        # отберёт кадры, а не пустое множество).
         return score_min
 
-    # Старт с score_min: при инклюзивном (>=) сравнении это делает кадр с
-    # минимальным score отбираемым, когда цель этого требует (раньше старт был
-    # score_min+step и глобальный минимум не мог попасть в выборку).
+    # Старт со score_min, чтобы кадр с минимальным score тоже мог попасть в выборку.
     threshold = score_min
     best = threshold
     for _ in range(2001):
@@ -305,11 +297,10 @@ def save_frames(
     output_dir: str,
     min_interval_frames: int,
 ) -> list[int]:
-    """Сохраняет отобранные кадры в output_dir, читая видео последовательно.
+    """Сохраняет отобранные кадры в output_dir.
 
-    Раньше для каждого кадра делался cap.set(POS_FRAMES, idx) + read() —
-    случайный seek по видео медленный. Теперь читаем подряд до последнего
-    нужного кадра и сохраняем только попавшие в выборку.
+    Читает видео последовательно до последнего нужного кадра (без медленного
+    случайного seek) и сохраняет только попавшие в выборку.
     """
     os.makedirs(output_dir, exist_ok=True)
     wanted = selected_indices(total_scores, threshold, min_interval_frames)

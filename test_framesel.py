@@ -103,17 +103,18 @@ def test_select_frames_min_interval():
 
 
 def test_select_frames_single_frame():
-    """Всего один кадр — range=0, порог равен этому score."""
+    """Один кадр: range=0, порог равен его score, и сам кадр отбирается."""
     scores = {0: 50.0}
     threshold = select_frames(
         scores, fps=1.0, min_interval_frames=0, target_fps=1.0, total_frames=1
     )
 
     assert threshold == 50.0
+    assert selected_indices(scores, threshold, min_interval_frames=0) == [0]
 
 
 def test_select_frames_meets_target():
-    """Регрессия на off-by-one: должно отобраться ровно target_count кадров, не на 1 меньше."""
+    """Должно отобраться ровно target_count кадров (а не на один меньше)."""
     scores = {i: float(i * 10) for i in range(10)}  # 0,10,...,90
     # 10 кадров, fps=10, target_fps=2 → target_count = 2
     threshold = select_frames(
@@ -121,12 +122,12 @@ def test_select_frames_meets_target():
     )
     picked = selected_indices(scores, threshold, min_interval_frames=0)
 
-    assert len(picked) == 2  # прежняя версия дала бы 1
+    assert len(picked) == 2
     assert picked == [8, 9]  # два самых высоких score
 
 
 def test_select_frames_all_equal_selects_nonempty():
-    """Регрессия (FIX 1): при равных score отбор НЕ должен быть пустым."""
+    """При равных score отбор не должен быть пустым."""
     scores = {0: 7.0, 1: 7.0, 2: 7.0}
     threshold = select_frames(
         scores, fps=3.0, min_interval_frames=0, target_fps=1.0, total_frames=3
@@ -135,18 +136,8 @@ def test_select_frames_all_equal_selects_nonempty():
     assert picked, "при равных score должен отбираться хотя бы один кадр"
 
 
-def test_select_frames_single_frame_selects_it():
-    """Регрессия (FIX 1): единственный кадр должен отбираться (не ноль)."""
-    scores = {0: 50.0}
-    threshold = select_frames(
-        scores, fps=1.0, min_interval_frames=0, target_fps=1.0, total_frames=1
-    )
-    picked = selected_indices(scores, threshold, min_interval_frames=0)
-    assert picked == [0]
-
-
 def test_select_frames_lowest_frame_selectable():
-    """Регрессия (FIX 2): кадр с глобально минимальным score должен быть отбираем."""
+    """Кадр с глобально минимальным score должен быть отбираем при цели = все кадры."""
     scores = {0: 10.0, 1: 20.0, 2: 30.0}
     # target = все 3 кадра → порог должен опуститься до минимума и включить кадр 0
     threshold = select_frames(
@@ -157,11 +148,7 @@ def test_select_frames_lowest_frame_selectable():
 
 
 def test_save_frames_nonempty_on_equal_scores(tmp_path):
-    """Регрессия (FIX 1): при равных score save_frames должен сохранить кадры, не ноль.
-
-    Раньше select_frames возвращал score_min, а selected_indices сравнивал строго
-    (>), поэтому при равных score сохранялось 0 кадров.
-    """
+    """При равных score save_frames должен сохранить хотя бы один кадр."""
     video_path = tmp_path / "clip.mp4"
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(video_path), fourcc, 5.0, (32, 32))
