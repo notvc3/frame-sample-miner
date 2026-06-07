@@ -61,6 +61,8 @@ class Config:
     crowd_alpha: float = 0.5  # показатель N**alpha для свёртки вкладов людей в score кадра
     move_algo: str = "orb"  # как считать move: "orb" (гомография+треки) или "pose" (bbox-норм+IoU)
     iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
+    select_mode: str = "auto"  # режим отбора: threshold | diversity | auto (по интервалу)
+    diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в γ-метрике
     process_every_n: int = 1
     max_frames: int = 0  # 0 = без лимита; задаётся только бенчем (bench.py), не из CLI/конфига
     save_outputs: bool = True  # бенч ставит False — мерить вычисление без записи кадров/JSON
@@ -88,6 +90,10 @@ def load_config(path: str = "config.yaml") -> Config:
         crowd_alpha=float(raw.get("crowd_alpha", d.crowd_alpha)),
         move_algo=str(raw.get("move_algo", d.move_algo)),
         iou_threshold=float(raw.get("iou_threshold", d.iou_threshold)),
+        select_mode=str(raw.get("select_mode", d.select_mode)),
+        diversity_unmatched_penalty=float(
+            raw.get("diversity_unmatched_penalty", d.diversity_unmatched_penalty)
+        ),
         process_every_n=int(raw.get("process_every_n", d.process_every_n)),
         inference_size=tuple(raw.get("inference_size", d.inference_size)),
         orb_features=int(raw.get("orb_features", d.orb_features)),
@@ -132,12 +138,33 @@ def validate_crowd_alpha(crowd_alpha: float) -> None:
 
 
 MOVE_ALGOS = ("orb", "pose")
+SELECT_MODES = ("auto", "threshold", "diversity")
 
 
 def validate_move_algo(move_algo: str) -> None:
     """Проверяет, что выбран известный алгоритм move (orb или pose)."""
     if move_algo not in MOVE_ALGOS:
         raise ValueError(f"move_algo должен быть одним из {MOVE_ALGOS}, получено: {move_algo!r}")
+
+
+def validate_select_mode(select_mode: str) -> None:
+    """Проверяет, что выбран известный режим отбора (auto/threshold/diversity)."""
+    if select_mode not in SELECT_MODES:
+        raise ValueError(
+            f"select_mode должен быть одним из {SELECT_MODES}, получено: {select_mode!r}"
+        )
+
+
+def resolve_select_mode(select_mode: str, sample_interval_sec: float) -> str:
+    """Разрешает auto в конкретный режим по интервалу между кадрами (логика #5).
+
+    auto: при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC) парный порог надёжен →
+    "threshold"; при разреженном (низкий FPS / большой process_every_n) парный move
+    деградирует → "diversity". Явно заданный режим возвращается как есть.
+    """
+    if select_mode != "auto":
+        return select_mode
+    return "threshold" if sample_interval_sec <= MAX_SAMPLE_INTERVAL_SEC else "diversity"
 
 
 def set_seed(seed: int) -> None:
@@ -495,25 +522,116 @@ def select_frames(
     )
 
 
-def save_frames(
-    cap: cv2.VideoCapture,
-    total_scores: dict[int, float],
-    threshold: float,
-    output_dir: str,
+def pose_distance(pose_a: np.ndarray, pose_b: np.ndarray) -> float:
+    """Расстояние между двумя позами: среднее L2 по точкам (bbox-нормированным)."""
+    return float(np.mean(np.linalg.norm(pose_a - pose_b, axis=1)))
+
+
+def match_poses(poses_a: list[np.ndarray], poses_b: list[np.ndarray]) -> list[tuple[int, int]]:
+    """Жадно сопоставляет позы двух кадров по близости (ближайшие пары первыми).
+
+    Каждую позу берём не более одного раза. Возвращает список пар (ia, ib).
+    Сопоставление по самой метрике (Chamfer-подобно) — трекер/порядок людей не нужны.
+    """
+    pairs = []
+    for ia, pa in enumerate(poses_a):
+        for ib, pb in enumerate(poses_b):
+            pairs.append((pose_distance(pa, pb), ia, ib))
+    pairs.sort(key=lambda t: t[0])  # по возрастанию: ближайшие сначала
+
+    used_a: set[int] = set()
+    used_b: set[int] = set()
+    result: list[tuple[int, int]] = []
+    for _, ia, ib in pairs:
+        if ia in used_a or ib in used_b:
+            continue
+        result.append((ia, ib))
+        used_a.add(ia)
+        used_b.add(ib)
+    return result
+
+
+def frame_distance(poses_a: list[np.ndarray], poses_b: list[np.ndarray], cfg: Config) -> float:
+    """γ-расстояние между двумя кадрами по набору поз (для diversity-отбора).
+
+    Сопоставляет людей (match_poses), берёт расстояния по парам, а непарных людей
+    (разный состав) штрафует фиксированным diversity_unmatched_penalty. Всё вместе
+    сворачивается через aggregate_crowd(crowd_alpha) — то есть count-инвариантно
+    так же, как vis/move: число людей само по себе расстояние не раздувает.
+    Два пустых кадра → 0.0.
+    """
+    na, nb = len(poses_a), len(poses_b)
+    if na == 0 and nb == 0:
+        return 0.0
+
+    matches = match_poses(poses_a, poses_b)
+    contribs = [pose_distance(poses_a[ia], poses_b[ib]) for ia, ib in matches]
+    n_unmatched = (na - len(matches)) + (nb - len(matches))
+    contribs.extend([cfg.diversity_unmatched_penalty] * n_unmatched)
+    return aggregate_crowd(contribs, cfg.crowd_alpha)
+
+
+def select_diverse(
+    frame_poses: dict[int, list[np.ndarray]],
+    vis_scores: dict[int, float],
+    target_count: int,
     min_interval_frames: int,
+    cfg: Config,
 ) -> list[int]:
-    """Сохраняет отобранные кадры в output_dir.
+    """Отбирает ~target_count максимально непохожих кадров (farthest-point sampling).
+
+    Старт — кадр с наибольшим vis_score (самый «нагруженный»). Дальше каждый раз
+    добавляем кадр, максимально далёкий (по frame_distance) от уже выбранных —
+    «самый новый». Соблюдается min_interval_frames по индексу. Не нужны ни ассоциация
+    по треку, ни порядок кадров, поэтому работает на низком FPS и разных сценах.
+    """
+    indices = sorted(frame_poses)
+    if not indices:
+        return []
+
+    seed = max(indices, key=lambda i: vis_scores.get(i, 0.0))
+    selected = [seed]
+
+    def respects_interval(idx: int) -> bool:
+        return all(abs(idx - c) >= min_interval_frames for c in selected)
+
+    while len(selected) < target_count:
+        best_idx: int | None = None
+        best_min_dist = -1.0
+        for i in indices:
+            if i in selected:
+                continue
+            if min_interval_frames > 0 and not respects_interval(i):
+                continue
+            min_dist = min(frame_distance(frame_poses[i], frame_poses[c], cfg) for c in selected)
+            if min_dist > best_min_dist:
+                best_min_dist = min_dist
+                best_idx = i
+        if best_idx is None:  # ни один кадр не проходит по интервалу — стоп
+            break
+        selected.append(best_idx)
+
+    return sorted(selected)
+
+
+def save_frames_at(
+    cap: cv2.VideoCapture,
+    wanted: list[int],
+    output_dir: str,
+) -> list[int]:
+    """Сохраняет кадры с указанными индексами в output_dir.
 
     Читает видео последовательно до последнего нужного кадра (без медленного
-    случайного seek) и сохраняет только попавшие в выборку.
+    случайного seek) и сохраняет только попавшие в список. Общий путь сохранения
+    для обоих режимов отбора: threshold передаёт сюда selected_indices, diversity —
+    результат select_diverse.
     """
     os.makedirs(output_dir, exist_ok=True)
-    wanted = selected_indices(total_scores, threshold, min_interval_frames)
     if not wanted:
         return []
 
     wanted_set = set(wanted)
-    max_idx = wanted[-1]
+    max_idx = max(wanted)
     saved: list[int] = []
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -529,6 +647,18 @@ def save_frames(
         idx += 1
 
     return saved
+
+
+def save_frames(
+    cap: cv2.VideoCapture,
+    total_scores: dict[int, float],
+    threshold: float,
+    output_dir: str,
+    min_interval_frames: int,
+) -> list[int]:
+    """Отбирает кадры по порогу (selected_indices) и сохраняет их (save_frames_at)."""
+    wanted = selected_indices(total_scores, threshold, min_interval_frames)
+    return save_frames_at(cap, wanted, output_dir)
 
 
 def save_json(
@@ -560,7 +690,7 @@ def write_run_manifest(
     total_frames: int,
     frames_processed: int,
     total_scores: dict[int, float],
-    threshold: float,
+    threshold: float | None,
     saved_indices: list[int],
     elapsed_sec: float,
     started_at: str,
@@ -631,11 +761,23 @@ def process_video(
             raise VideoProcessingError(f"Видео не содержит кадров: {video_path}")
         min_interval_frames = int(cfg.min_interval_sec * fps)
 
-        # Предупреждение актуально только для move_algo=orb: оно про деградацию
-        # ассоциации треков (model.track). В режиме pose move считается по IoU
-        # боксов без трекера, поэтому большой интервал ему не страшен — не пугаем.
         sample_interval_sec = cfg.process_every_n / fps
-        if cfg.move_algo == "orb" and sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
+        effective_select = resolve_select_mode(cfg.select_mode, sample_interval_sec)
+        diversity = effective_select == "diversity"
+        # Трекер (model.track) нужен только пути threshold+orb — он читает boxes.id.
+        # pose ассоциирует по IoU, diversity вообще не сопоставляет по соседям → им
+        # хватает predict без трекера (быстрее, детерминированнее).
+        use_tracker = effective_select == "threshold" and cfg.move_algo == "orb"
+
+        if cfg.select_mode == "auto" and diversity:
+            logger.info(
+                "Интервал между кадрами %.3f с > %.3f с → авто-режим отбора: diversity (γ)",
+                sample_interval_sec,
+                MAX_SAMPLE_INTERVAL_SEC,
+            )
+        # Предупреждение — только для threshold+orb: оно про деградацию ассоциации
+        # треков. pose/diversity к большому интервалу устойчивы — не пугаем.
+        if use_tracker and sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
             logger.warning(
                 "Интервал между обрабатываемыми кадрами %.3f с > порога %.3f с "
                 "(fps=%.1f, process_every_n=%d): при таком интервале ассоциация треков "
@@ -655,6 +797,7 @@ def process_video(
         prev_poses: list[np.ndarray] = []
         vis_scores: dict[int, float] = {}
         move_scores: dict[int, float] = {}
+        frame_poses: dict[int, list[np.ndarray]] = {}  # позы по кадрам (для diversity-отбора)
         sw, sh = cfg.inference_size
 
         frame_count = 0  # все прочитанные кадры (включая пропущенные)
@@ -676,20 +819,25 @@ def process_video(
                 logger.info("Обработка кадра %d / %d", frame_count, total_frames)
 
             _t = perf()
-            if cfg.move_algo == "orb":
-                # track = детектор + поза + трекер: orb-путь читает boxes.id для
-                # ассоциации людей по треку.
+            if use_tracker:
+                # track = детектор + поза + трекер: путь threshold+orb читает boxes.id.
                 results = model.track(frame_small, persist=True, verbose=False)
             else:
-                # pose-путь ассоциирует по IoU и не использует id → трекер не нужен.
-                # predict без трекера быстрее и детерминированнее, и снимает требование
-                # «состояние трекера не делится между видео» (см. batch.py). ВНИМАНИЕ:
-                # t_infer в pose-режиме не включает стадию трекинга, поэтому infer-время
-                # orb и pose между собой напрямую не сравнимо (важно для profile/bench).
+                # pose/diversity не используют id → predict без трекера: быстрее,
+                # детерминированнее, снимает требование «состояние трекера не делится
+                # между видео» (см. batch.py). ВНИМАНИЕ: t_infer тут без стадии трекинга,
+                # поэтому infer-время track- и predict-путей напрямую не сравнимо.
                 results = model.predict(frame_small, verbose=False)
             t_infer += perf() - _t
 
-            if cfg.move_algo == "orb":
+            if diversity:
+                # γ-режим: парный move не нужен — копим только vis и набор поз кадра.
+                _t = perf()
+                vis_score, _move, _boxes, curr_poses = score_frame_pose(results, [], [], cfg)
+                t_score += perf() - _t
+                vis_scores[frame_count] = vis_score
+                frame_poses[frame_count] = curr_poses
+            elif cfg.move_algo == "orb":
                 _t = perf()
                 H_to_prev, prev_kp, prev_des = compute_homography(
                     frame_small, results, orb, bf, prev_kp, prev_des, cfg
@@ -702,15 +850,17 @@ def process_video(
                 )
                 t_score += perf() - _t
                 prev_landmarks.update(new_landmarks)
-            else:  # move_algo == "pose": без гомографии, ассоциация по IoU боксов
+                vis_scores[frame_count] = vis_score
+                move_scores[frame_count] = move_score
+            else:  # threshold + pose: без гомографии, ассоциация по IoU боксов
                 _t = perf()
                 vis_score, move_score, prev_boxes, prev_poses = score_frame_pose(
                     results, prev_boxes, prev_poses, cfg
                 )
                 t_score += perf() - _t
+                vis_scores[frame_count] = vis_score
+                move_scores[frame_count] = move_score
 
-            vis_scores[frame_count] = vis_score
-            move_scores[frame_count] = move_score
             frames_scored += 1
             frame_count += 1
             if cfg.max_frames and frames_scored >= cfg.max_frames:
@@ -722,16 +872,31 @@ def process_video(
             timings["homography"] = timings.get("homography", 0.0) + t_homo
             timings["score"] = timings.get("score", 0.0) + t_score
 
-        total_scores = normalize_scores(vis_scores, move_scores, cfg.vis_weight, cfg.move_weight)
-        if not total_scores:
-            raise VideoProcessingError(
-                "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
+        if diversity:
+            if not vis_scores:
+                raise VideoProcessingError(
+                    "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
+                )
+            logger.info("Отбор кадров (diversity, γ)")
+            target_count = max(int((total_frames / fps) * cfg.target_fps), 1)
+            wanted = select_diverse(frame_poses, vis_scores, target_count, min_interval_frames, cfg)
+            # Артефакты/манифест: total = vis (парного move в этом режиме нет),
+            # порог неприменим (отбор не пороговый).
+            total_scores = dict(vis_scores)
+            threshold = None
+        else:
+            total_scores = normalize_scores(
+                vis_scores, move_scores, cfg.vis_weight, cfg.move_weight
             )
-
-        logger.info("Отбор кадров")
-        threshold = select_frames(
-            total_scores, fps, min_interval_frames, cfg.target_fps, total_frames
-        )
+            if not total_scores:
+                raise VideoProcessingError(
+                    "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
+                )
+            logger.info("Отбор кадров")
+            threshold = select_frames(
+                total_scores, fps, min_interval_frames, cfg.target_fps, total_frames
+            )
+            wanted = selected_indices(total_scores, threshold, min_interval_frames)
 
         # Бенч (save_outputs=False) меряет только вычисление: запись кадров, JSON и
         # манифест — лишний I/O, для замера не нужны, пропускаем.
@@ -739,7 +904,7 @@ def process_video(
             return
 
         logger.info("Сохранение")
-        saved_indices = save_frames(cap, total_scores, threshold, output_dir, min_interval_frames)
+        saved_indices = save_frames_at(cap, wanted, output_dir)
     finally:
         cap.release()
 
@@ -827,6 +992,15 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         help=f"порог IoU для ассоциации людей (move_algo=pose; default: {cfg.iou_threshold})",
     )
     parser.add_argument(
+        "--select",
+        choices=SELECT_MODES,
+        default=cfg.select_mode,
+        help=(
+            f"режим отбора: threshold (по score), diversity (γ-разнообразие), "
+            f"auto (по интервалу между кадрами; default: {cfg.select_mode})"
+        ),
+    )
+    parser.add_argument(
         "--orb-features",
         type=int,
         default=cfg.orb_features,
@@ -854,12 +1028,14 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     cfg.crowd_alpha = args.crowd_alpha
     cfg.move_algo = args.move_algo
     cfg.iou_threshold = args.iou_threshold
+    cfg.select_mode = args.select
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
     cfg.seed = args.seed
     validate_weights(cfg.vis_weight, cfg.move_weight)
     validate_crowd_alpha(cfg.crowd_alpha)
     validate_move_algo(cfg.move_algo)
+    validate_select_mode(cfg.select_mode)
 
 
 if __name__ == "__main__":

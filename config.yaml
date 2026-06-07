@@ -24,6 +24,13 @@ crowd_alpha: 0.5
 move_algo: orb
 iou_threshold: 0.3            # порог IoU для ассоциации людей между кадрами (move_algo=pose)
 
+# Режим отбора кадров:
+#   threshold — по порогу score (классический парный путь);
+#   diversity — γ-разнообразие (farthest-point по позам), устойчив к низкому FPS;
+#   auto      — по интервалу между кадрами: threshold при плотном, diversity при разреженном.
+select_mode: auto
+diversity_unmatched_penalty: 0.5   # штраф за непарного человека в γ-метрике (в масштабе позы)
+
 process_every_n: 1            # обрабатывать каждый N-й кадр (>1 ломает трекинг, см. README)
 inference_size: [1280, 720]   # разрешение для YOLO (ширина, высота)
 

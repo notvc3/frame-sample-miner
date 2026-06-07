@@ -26,16 +26,22 @@ from framesel import (
     bbox_normalize,
     compute_homography,
     file_sha256,
+    frame_distance,
     iou,
     load_config,
+    match_poses,
     normalize_scores,
+    pose_distance,
     process_video,
+    resolve_select_mode,
     save_frames,
     score_frame,
+    select_diverse,
     select_frames,
     selected_indices,
     validate_crowd_alpha,
     validate_move_algo,
+    validate_select_mode,
     validate_weights,
 )
 
@@ -225,6 +231,93 @@ def test_validate_move_algo():
         validate_move_algo("magic")
 
 
+# ---- γ-diversity: метрика и farthest-point отбор (#4) ----
+
+
+def test_pose_distance_zero_and_positive():
+    """Одинаковые позы → 0; иначе среднее L2 по точкам."""
+    a = np.array([[0.0, 0.0], [1.0, 1.0]])
+    assert pose_distance(a, a) == 0.0
+    b = np.array([[0.0, 0.0], [1.0, 0.0]])  # вторая точка на 1 ниже
+    assert pose_distance(a, b) == pytest.approx(0.5)  # (0 + 1) / 2
+
+
+def test_match_poses_greedy_one_to_one():
+    """Сопоставляются ближайшие пары, каждая поза — не более одного раза."""
+    a = [np.array([[0.0, 0.0]]), np.array([[10.0, 0.0]])]
+    b = [np.array([[10.1, 0.0]]), np.array([[0.1, 0.0]])]
+    assert sorted(match_poses(a, b)) == [(0, 1), (1, 0)]
+
+
+def test_match_poses_uneven_counts():
+    """Разное число людей: лишние остаются без пары."""
+    a = [np.array([[0.0, 0.0]])]
+    b = [np.array([[0.0, 0.0]]), np.array([[5.0, 0.0]])]
+    assert match_poses(a, b) == [(0, 0)]
+
+
+def test_frame_distance_identical_and_empty():
+    """Идентичные наборы поз → 0; два пустых кадра → 0."""
+    cfg = Config()
+    poses = [np.array([[0.0, 0.0], [1.0, 1.0]])]
+    assert frame_distance(poses, [p.copy() for p in poses], cfg) == 0.0
+    assert frame_distance([], [], cfg) == 0.0
+
+
+def test_frame_distance_unmatched_penalty():
+    """Непарный человек добавляет diversity_unmatched_penalty (alpha=0 → сумма)."""
+    cfg = Config(diversity_unmatched_penalty=0.5, crowd_alpha=0.0)
+    a = [np.array([[0.0, 0.0]])]
+    b = [np.array([[0.0, 0.0]]), np.array([[9.0, 9.0]])]
+    # пара a0↔b0 (d=0) + 1 непарный (штраф 0.5) → сумма 0.5
+    assert frame_distance(a, b, cfg) == pytest.approx(0.5)
+
+
+def test_select_diverse_picks_distinct_frames():
+    """Farthest-point: сид по vis, затем самые непохожие; почти-дубль отбрасывается."""
+    cfg = Config(crowd_alpha=0.0, diversity_unmatched_penalty=0.5)
+    stand = np.array([[0.0, 0.0], [0.0, 1.0]])
+    stand_dup = np.array([[0.01, 0.0], [0.0, 1.0]])  # почти как stand
+    bend = np.array([[1.0, 0.0], [0.0, 1.0]])
+    sit = np.array([[0.0, 0.0], [1.0, 1.0]])
+    frame_poses = {0: [stand], 1: [stand_dup], 2: [bend], 3: [sit]}
+    vis = {0: 10.0, 1: 0.0, 2: 0.0, 3: 0.0}  # сид = кадр 0
+
+    picked = select_diverse(frame_poses, vis, target_count=3, min_interval_frames=0, cfg=cfg)
+    assert picked == [0, 2, 3]  # дубль (1) отброшен в пользу разных поз
+
+
+def test_select_diverse_respects_min_interval():
+    """Соблюдается мин. интервал по индексу кадра (farthest-point на «линии»)."""
+    cfg = Config()
+    frame_poses = {i: [np.array([[float(i), 0.0]])] for i in range(5)}
+    vis = {i: 0.0 for i in range(5)}
+    vis[0] = 10.0  # сид = 0
+    picked = select_diverse(frame_poses, vis, target_count=5, min_interval_frames=2, cfg=cfg)
+    assert picked == [0, 2, 4]
+
+
+def test_select_diverse_empty():
+    """Нет кадров → пустой результат."""
+    assert select_diverse({}, {}, target_count=3, min_interval_frames=0, cfg=Config()) == []
+
+
+def test_validate_select_mode():
+    """select_mode — только из известного множества."""
+    for mode in ("auto", "threshold", "diversity"):
+        validate_select_mode(mode)
+    with pytest.raises(ValueError):
+        validate_select_mode("nope")
+
+
+def test_resolve_select_mode_auto_by_interval():
+    """auto: плотный интервал → threshold, разреженный → diversity; явное — как есть."""
+    assert resolve_select_mode("auto", 0.04) == "threshold"  # < MAX_SAMPLE_INTERVAL_SEC
+    assert resolve_select_mode("auto", 1.0) == "diversity"  # > MAX_SAMPLE_INTERVAL_SEC
+    assert resolve_select_mode("threshold", 1.0) == "threshold"  # явное не трогаем
+    assert resolve_select_mode("diversity", 0.04) == "diversity"
+
+
 # ---- общий CLI (framesel + batch) ----
 
 
@@ -275,6 +368,19 @@ def test_move_algo_flag_roundtrip_and_choices():
 
     with pytest.raises(SystemExit):  # choices=MOVE_ALGOS — argparse режет на парсинге
         parser.parse_args(["--move-algo", "magic"])
+
+
+def test_select_flag_roundtrip_and_choices():
+    """--select переопределяет cfg; неизвестный режим отвергает argparse."""
+    cfg = Config()
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+
+    apply_settings_args(cfg, parser.parse_args(["--select", "diversity"]))
+    assert cfg.select_mode == "diversity"
+
+    with pytest.raises(SystemExit):  # choices=SELECT_MODES
+        parser.parse_args(["--select", "nope"])
 
 
 # ---- selected_indices ----
