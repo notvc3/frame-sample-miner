@@ -20,9 +20,13 @@ from framesel import (
     Config,
     VideoProcessingError,
     add_settings_args,
+    aggregate_crowd,
     apply_settings_args,
+    associate_by_iou,
+    bbox_normalize,
     compute_homography,
     file_sha256,
+    iou,
     load_config,
     normalize_scores,
     process_video,
@@ -30,6 +34,8 @@ from framesel import (
     score_frame,
     select_frames,
     selected_indices,
+    validate_crowd_alpha,
+    validate_move_algo,
     validate_weights,
 )
 
@@ -118,6 +124,107 @@ def test_score_frame_returns_triple():
     assert result == (0.0, 0.0, {})
 
 
+# ---- aggregate_crowd (свёртка по числу людей) ----
+
+
+def test_aggregate_crowd_endpoints():
+    """alpha=0 → сумма, alpha=1 → среднее, alpha=0.5 → между (деление на sqrt(N))."""
+    vals = [10.0, 10.0, 10.0, 10.0]  # 4 человека по 10
+    assert aggregate_crowd(vals, 0.0) == 40.0  # сумма
+    assert aggregate_crowd(vals, 1.0) == 10.0  # среднее
+    assert aggregate_crowd(vals, 0.5) == pytest.approx(20.0)  # 40 / sqrt(4)
+
+
+def test_aggregate_crowd_monotonic_in_count():
+    """При 0<alpha<1 больше людей → выше score, но сублинейно (не линейно)."""
+    one = aggregate_crowd([10.0], 0.5)
+    four = aggregate_crowd([10.0] * 4, 0.5)
+    assert four > one  # толпа ценится выше одиночки
+    assert four < 4 * one  # но не в 4 раза (сублинейно)
+
+
+def test_aggregate_crowd_empty_and_single():
+    """Пустой список → 0.0; один человек → его значение (N**alpha = 1)."""
+    assert aggregate_crowd([], 0.5) == 0.0
+    assert aggregate_crowd([7.0], 0.5) == 7.0
+
+
+def test_validate_crowd_alpha():
+    """alpha должен быть конечным и неотрицательным."""
+    validate_crowd_alpha(0.0)  # ок — сумма
+    validate_crowd_alpha(0.5)  # ок — между
+    validate_crowd_alpha(1.0)  # ок — среднее
+    with pytest.raises(ValueError):
+        validate_crowd_alpha(-0.1)
+    with pytest.raises(ValueError):
+        validate_crowd_alpha(float("nan"))
+    with pytest.raises(ValueError):
+        validate_crowd_alpha(float("inf"))
+
+
+# ---- move_algo=pose: bbox-нормировка, IoU, ассоциация (#2 + #3) ----
+
+
+def test_bbox_normalize_basic():
+    """Точки переводятся в доли внутри бокса: углы → 0 и 1, центр → 0.5."""
+    box = np.array([10.0, 20.0, 30.0, 60.0])  # w=20, h=40
+    kpts = np.array([[10.0, 20.0], [30.0, 60.0], [20.0, 40.0]])  # угол, угол, центр
+    out = bbox_normalize(kpts, box)
+    assert out == pytest.approx(np.array([[0.0, 0.0], [1.0, 1.0], [0.5, 0.5]]))
+
+
+def test_bbox_normalize_invariant_to_pan_zoom():
+    """Поза не меняется, если бокс и точки масштабируются/сдвигаются вместе (камера)."""
+    box1 = np.array([0.0, 0.0, 10.0, 10.0])
+    kpts1 = np.array([[2.0, 3.0], [8.0, 9.0]])
+    # «приблизили и сдвинули» камеру: ×2 и +5 и для бокса, и для точек
+    box2 = box1 * 2 + 5
+    kpts2 = kpts1 * 2 + 5
+    assert bbox_normalize(kpts1, box1) == pytest.approx(bbox_normalize(kpts2, box2))
+
+
+def test_bbox_normalize_degenerate_box_no_nan():
+    """Вырожденный бокс (нулевая сторона) не должен давать inf/nan."""
+    box = np.array([5.0, 5.0, 5.0, 25.0])  # ширина 0
+    out = bbox_normalize(np.array([[5.0, 15.0]]), box)
+    assert np.isfinite(out).all()
+
+
+def test_iou_identical_disjoint_partial():
+    """IoU: одинаковые → 1, непересекающиеся → 0, частичное перекрытие — между."""
+    a = np.array([0.0, 0.0, 10.0, 10.0])
+    assert iou(a, a) == pytest.approx(1.0)
+    assert iou(a, np.array([20.0, 20.0, 30.0, 30.0])) == 0.0
+    # перекрытие 5x10=50, объединение 100+100-50=150
+    half = np.array([5.0, 0.0, 15.0, 10.0])
+    assert iou(a, half) == pytest.approx(50.0 / 150.0)
+
+
+def test_associate_by_iou_greedy_and_threshold():
+    """Сопоставление берёт лучшие пары по IoU, каждого — один раз; слабые пары отбрасывает."""
+    prev = [np.array([0.0, 0.0, 10.0, 10.0]), np.array([100.0, 100.0, 110.0, 110.0])]
+    curr = [
+        np.array([101.0, 100.0, 111.0, 110.0]),  # близко к prev[1]
+        np.array([1.0, 0.0, 11.0, 10.0]),  # близко к prev[0]
+        np.array([500.0, 500.0, 510.0, 510.0]),  # ни к кому
+    ]
+    matching = associate_by_iou(prev, curr, iou_threshold=0.3)
+    assert matching == {0: 1, 1: 0}  # curr[2] не сопоставлен (нет пары выше порога)
+
+
+def test_associate_by_iou_empty_prev():
+    """Нет предыдущих боксов → пустое сопоставление (первый кадр)."""
+    assert associate_by_iou([], [np.array([0.0, 0.0, 1.0, 1.0])], 0.3) == {}
+
+
+def test_validate_move_algo():
+    """move_algo — только из известного множества."""
+    validate_move_algo("orb")
+    validate_move_algo("pose")
+    with pytest.raises(ValueError):
+        validate_move_algo("magic")
+
+
 # ---- общий CLI (framesel + batch) ----
 
 
@@ -142,6 +249,32 @@ def test_apply_settings_args_validates_weights():
     args = parser.parse_args(["--vis-weight", "0", "--move-weight", "0"])
     with pytest.raises(ValueError):
         apply_settings_args(cfg, args)
+
+
+def test_crowd_alpha_flag_roundtrip_and_validation():
+    """--crowd-alpha переопределяет cfg и валидируется в той же единой точке."""
+    cfg = Config()
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+
+    apply_settings_args(cfg, parser.parse_args(["--crowd-alpha", "0.7"]))
+    assert cfg.crowd_alpha == 0.7
+
+    with pytest.raises(ValueError):
+        apply_settings_args(cfg, parser.parse_args(["--crowd-alpha", "-1"]))
+
+
+def test_move_algo_flag_roundtrip_and_choices():
+    """--move-algo переопределяет cfg; неизвестное значение отвергает argparse."""
+    cfg = Config()
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+
+    apply_settings_args(cfg, parser.parse_args(["--move-algo", "pose"]))
+    assert cfg.move_algo == "pose"
+
+    with pytest.raises(SystemExit):  # choices=MOVE_ALGOS — argparse режет на парсинге
+        parser.parse_args(["--move-algo", "magic"])
 
 
 # ---- selected_indices ----

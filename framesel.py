@@ -58,6 +58,9 @@ class Config:
     visibility_threshold: float = 0.5
     vis_weight: float = 0.5
     move_weight: float = 0.5
+    crowd_alpha: float = 0.5  # показатель N**alpha для свёртки вкладов людей в score кадра
+    move_algo: str = "orb"  # как считать move: "orb" (гомография+треки) или "pose" (bbox-норм+IoU)
+    iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
     process_every_n: int = 1
     max_frames: int = 0  # 0 = без лимита; задаётся только бенчем (bench.py), не из CLI/конфига
     save_outputs: bool = True  # бенч ставит False — мерить вычисление без записи кадров/JSON
@@ -82,6 +85,9 @@ def load_config(path: str = "config.yaml") -> Config:
         visibility_threshold=float(raw.get("visibility_threshold", d.visibility_threshold)),
         vis_weight=float(raw.get("vis_weight", d.vis_weight)),
         move_weight=float(raw.get("move_weight", d.move_weight)),
+        crowd_alpha=float(raw.get("crowd_alpha", d.crowd_alpha)),
+        move_algo=str(raw.get("move_algo", d.move_algo)),
+        iou_threshold=float(raw.get("iou_threshold", d.iou_threshold)),
         process_every_n=int(raw.get("process_every_n", d.process_every_n)),
         inference_size=tuple(raw.get("inference_size", d.inference_size)),
         orb_features=int(raw.get("orb_features", d.orb_features)),
@@ -110,6 +116,28 @@ def validate_weights(vis_weight: float, move_weight: float) -> None:
         )
     if vis_weight + move_weight <= 0:
         raise ValueError("Сумма долей vis_weight + move_weight должна быть > 0")
+
+
+def validate_crowd_alpha(crowd_alpha: float) -> None:
+    """Проверяет показатель crowd-агрегации: конечный и неотрицательный.
+
+    Осмысленный диапазон — [0, 1] (0=сумма, 1=среднее), но больше 1 не запрещаем:
+    это просто более агрессивное гашение толпы. Отрицательный alpha раздувал бы
+    score с числом людей (N**neg растёт в знаменателе наоборот) — это бессмыслица.
+    """
+    if not math.isfinite(crowd_alpha):
+        raise ValueError(f"crowd_alpha должен быть конечным числом: {crowd_alpha}")
+    if crowd_alpha < 0:
+        raise ValueError(f"crowd_alpha не может быть отрицательным: {crowd_alpha}")
+
+
+MOVE_ALGOS = ("orb", "pose")
+
+
+def validate_move_algo(move_algo: str) -> None:
+    """Проверяет, что выбран известный алгоритм move (orb или pose)."""
+    if move_algo not in MOVE_ALGOS:
+        raise ValueError(f"move_algo должен быть одним из {MOVE_ALGOS}, получено: {move_algo!r}")
 
 
 def set_seed(seed: int) -> None:
@@ -187,6 +215,24 @@ def compute_homography(
     return H_to_prev, kp_curr, des_curr
 
 
+def aggregate_crowd(per_person: list[float], alpha: float) -> float:
+    """Сворачивает вклады отдельных людей в один score кадра сублинейно: sum / N**alpha.
+
+    Управляет «перекосом по числу людей» одним показателем:
+    - alpha = 0   → чистая сумма: больше людей → линейно выше (кадр выигрывает за счёт толпы);
+    - alpha = 1   → среднее: число людей не влияет вовсе;
+    - alpha = 0.5 → между ними (дефолт): больше людей → выше, но с убывающей отдачей.
+
+    Пустой список → 0.0 (нет людей/совпадений — нечего агрегировать). N — длина
+    списка вкладывающихся людей: для vis это люди с перекрытием, для move —
+    сопоставленные с предыдущим кадром (см. score_frame).
+    """
+    n = len(per_person)
+    if n == 0:
+        return 0.0
+    return sum(per_person) / (n**alpha)
+
+
 def score_frame(
     results: list[Results],
     H_to_prev: np.ndarray | None,
@@ -201,8 +247,10 @@ def score_frame(
     со следующим кадром). Возвращает ровно три значения — на эту арность
     завязаны распаковка в process_video и тест test_score_frame_returns_triple.
     """
-    vis_score = 0.0
-    move_score = 0.0
+    # Вклад каждого человека копим отдельно, затем сворачиваем через aggregate_crowd
+    # (sum / N**crowd_alpha) — чтобы число людей в кадре не задирало score линейно.
+    vis_contribs: list[float] = []  # по людям с перекрытием точек
+    move_contribs: list[float] = []  # по людям, сопоставленным с предыдущим кадром
     new_landmarks: dict[int, np.ndarray] = {}
 
     for r in results:
@@ -227,17 +275,128 @@ def score_frame(
 
             if r.keypoints.conf is not None:
                 confs = r.keypoints.conf.cpu().numpy()[i]
+                vis_person = 0.0
                 for conf in confs:
                     if conf < cfg.visibility_threshold:
-                        vis_score += (cfg.visibility_threshold - float(conf)) * 2.0
+                        vis_person += (cfg.visibility_threshold - float(conf)) * 2.0
+                # Полностью видимые люди (vis_person == 0) не идут в N, иначе зрители
+                # без перекрытия разбавляли бы среднее и занижали score кадра.
+                if vis_person > 0:
+                    vis_contribs.append(vis_person)
 
             if tid in prev_landmarks:
                 diff = np.mean(np.linalg.norm(person_stab_norm - prev_landmarks[tid], axis=1))
-                move_score += float(diff) * 1000
+                move_contribs.append(float(diff) * 1000)
 
             new_landmarks[tid] = person_raw_norm
 
+    vis_score = aggregate_crowd(vis_contribs, cfg.crowd_alpha)
+    move_score = aggregate_crowd(move_contribs, cfg.crowd_alpha)
     return vis_score, move_score, new_landmarks
+
+
+def bbox_normalize(keypoints: np.ndarray, box: np.ndarray) -> np.ndarray:
+    """Нормирует точки человека в [0, 1] относительно его bbox (xyxy).
+
+    В отличие от нормировки по кадру, это инвариантно к пану/зуму камеры: бокс
+    едет и масштабируется вместе с человеком, поэтому пан/зум сокращаются, а в
+    «движении» остаётся только изменение формы тела. Поэтому гомография не нужна.
+    Вырожденная сторона бокса (0) заменяется на 1 — защита от inf/nan.
+    """
+    x1, y1, x2, y2 = (float(v) for v in box)
+    w = (x2 - x1) or 1.0
+    h = (y2 - y1) or 1.0
+    return ((keypoints - [x1, y1]) / [w, h]).astype(np.float32)
+
+
+def iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    """IoU двух боксов xyxy. 0, если не пересекаются или площадь объединения нулевая."""
+    ax1, ay1, ax2, ay2 = (float(v) for v in box_a)
+    bx1, by1, bx2, by2 = (float(v) for v in box_b)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def associate_by_iou(
+    prev_boxes: list[np.ndarray], curr_boxes: list[np.ndarray], iou_threshold: float
+) -> dict[int, int]:
+    """Жадно сопоставляет текущих людей с предыдущими по боксам — замена трекеру.
+
+    Возвращает {curr_idx: prev_idx}. Идём по парам в порядке убывания IoU и
+    забираем каждого человека только один раз; пары ниже порога не сопоставляем.
+    Не зависит от FPS (нет накопления состояния трекера), поэтому работает там, где
+    model.track «скачет» по ID — на низком FPS / разреженном наборе кадров.
+    """
+    pairs = []
+    for ci, cb in enumerate(curr_boxes):
+        for pi, pb in enumerate(prev_boxes):
+            v = iou(cb, pb)
+            if v >= iou_threshold:
+                pairs.append((v, ci, pi))
+    pairs.sort(key=lambda t: t[0], reverse=True)
+
+    matched_curr: set[int] = set()
+    matched_prev: set[int] = set()
+    result: dict[int, int] = {}
+    for _, ci, pi in pairs:
+        if ci in matched_curr or pi in matched_prev:
+            continue
+        result[ci] = pi
+        matched_curr.add(ci)
+        matched_prev.add(pi)
+    return result
+
+
+def score_frame_pose(
+    results: list[Results],
+    prev_boxes: list[np.ndarray],
+    prev_poses: list[np.ndarray],
+    cfg: Config,
+) -> tuple[float, float, list[np.ndarray], list[np.ndarray]]:
+    """move_algo=pose: vis как обычно; move — изменение нормированной по bbox позы.
+
+    Людей между кадрами сопоставляет по IoU боксов (associate_by_iou), а не по
+    track-id, и меряет движение в bbox-нормированных координатах (bbox_normalize) —
+    без гомографии. Возвращает (vis_score, move_score, curr_boxes, curr_poses);
+    боксы/позы текущего кадра идут в prev_* для следующего кадра.
+    """
+    vis_contribs: list[float] = []
+    curr_boxes: list[np.ndarray] = []
+    curr_poses: list[np.ndarray] = []
+
+    for r in results:
+        if r.keypoints is None or r.boxes is None:
+            continue
+        kpts = r.keypoints.xy.cpu().numpy()
+        boxes = r.boxes.xyxy.cpu().numpy()
+        confs = r.keypoints.conf.cpu().numpy() if r.keypoints.conf is not None else None
+        for i in range(kpts.shape[0]):
+            box = boxes[i]
+            curr_boxes.append(box)
+            curr_poses.append(bbox_normalize(kpts[i], box))
+            if confs is not None:
+                vis_person = 0.0
+                for conf in confs[i]:
+                    if conf < cfg.visibility_threshold:
+                        vis_person += (cfg.visibility_threshold - float(conf)) * 2.0
+                if vis_person > 0:
+                    vis_contribs.append(vis_person)
+
+    move_contribs: list[float] = []
+    if prev_boxes:
+        matching = associate_by_iou(prev_boxes, curr_boxes, cfg.iou_threshold)
+        for ci, pi in matching.items():
+            diff = float(np.mean(np.linalg.norm(curr_poses[ci] - prev_poses[pi], axis=1)))
+            move_contribs.append(diff * 1000)
+
+    vis_score = aggregate_crowd(vis_contribs, cfg.crowd_alpha)
+    move_score = aggregate_crowd(move_contribs, cfg.crowd_alpha)
+    return vis_score, move_score, curr_boxes, curr_poses
 
 
 def normalize_scores(
@@ -472,8 +631,11 @@ def process_video(
             raise VideoProcessingError(f"Видео не содержит кадров: {video_path}")
         min_interval_frames = int(cfg.min_interval_sec * fps)
 
+        # Предупреждение актуально только для move_algo=orb: оно про деградацию
+        # ассоциации треков (model.track). В режиме pose move считается по IoU
+        # боксов без трекера, поэтому большой интервал ему не страшен — не пугаем.
         sample_interval_sec = cfg.process_every_n / fps
-        if sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
+        if cfg.move_algo == "orb" and sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
             logger.warning(
                 "Интервал между обрабатываемыми кадрами %.3f с > порога %.3f с "
                 "(fps=%.1f, process_every_n=%d): при таком интервале ассоциация треков "
@@ -488,7 +650,9 @@ def process_video(
         orb = cv2.ORB_create(nfeatures=cfg.orb_features)
         bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         prev_kp, prev_des = None, None
-        prev_landmarks: dict[int, np.ndarray] = {}
+        prev_landmarks: dict[int, np.ndarray] = {}  # для move_algo=orb (по track-id)
+        prev_boxes: list[np.ndarray] = []  # для move_algo=pose (ассоциация по IoU)
+        prev_poses: list[np.ndarray] = []
         vis_scores: dict[int, float] = {}
         move_scores: dict[int, float] = {}
         sw, sh = cfg.inference_size
@@ -512,22 +676,39 @@ def process_video(
                 logger.info("Обработка кадра %d / %d", frame_count, total_frames)
 
             _t = perf()
-            results = model.track(frame_small, persist=True, verbose=False)
+            if cfg.move_algo == "orb":
+                # track = детектор + поза + трекер: orb-путь читает boxes.id для
+                # ассоциации людей по треку.
+                results = model.track(frame_small, persist=True, verbose=False)
+            else:
+                # pose-путь ассоциирует по IoU и не использует id → трекер не нужен.
+                # predict без трекера быстрее и детерминированнее, и снимает требование
+                # «состояние трекера не делится между видео» (см. batch.py). ВНИМАНИЕ:
+                # t_infer в pose-режиме не включает стадию трекинга, поэтому infer-время
+                # orb и pose между собой напрямую не сравнимо (важно для profile/bench).
+                results = model.predict(frame_small, verbose=False)
             t_infer += perf() - _t
 
-            _t = perf()
-            H_to_prev, prev_kp, prev_des = compute_homography(
-                frame_small, results, orb, bf, prev_kp, prev_des, cfg
-            )
-            t_homo += perf() - _t
+            if cfg.move_algo == "orb":
+                _t = perf()
+                H_to_prev, prev_kp, prev_des = compute_homography(
+                    frame_small, results, orb, bf, prev_kp, prev_des, cfg
+                )
+                t_homo += perf() - _t
 
-            _t = perf()
-            vis_score, move_score, new_landmarks = score_frame(
-                results, H_to_prev, sw, sh, prev_landmarks, cfg
-            )
-            t_score += perf() - _t
+                _t = perf()
+                vis_score, move_score, new_landmarks = score_frame(
+                    results, H_to_prev, sw, sh, prev_landmarks, cfg
+                )
+                t_score += perf() - _t
+                prev_landmarks.update(new_landmarks)
+            else:  # move_algo == "pose": без гомографии, ассоциация по IoU боксов
+                _t = perf()
+                vis_score, move_score, prev_boxes, prev_poses = score_frame_pose(
+                    results, prev_boxes, prev_poses, cfg
+                )
+                t_score += perf() - _t
 
-            prev_landmarks.update(new_landmarks)
             vis_scores[frame_count] = vis_score
             move_scores[frame_count] = move_score
             frames_scored += 1
@@ -622,6 +803,30 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         help=f"доля movement-критерия в score (default: {cfg.move_weight})",
     )
     parser.add_argument(
+        "--crowd-alpha",
+        type=float,
+        default=cfg.crowd_alpha,
+        help=(
+            f"свёртка вкладов людей в score кадра: N**alpha "
+            f"(0=сумма, 1=среднее, 0.5=между; default: {cfg.crowd_alpha})"
+        ),
+    )
+    parser.add_argument(
+        "--move-algo",
+        choices=MOVE_ALGOS,
+        default=cfg.move_algo,
+        help=(
+            f"алгоритм movement: orb (гомография+треки, для плотного видео) или "
+            f"pose (bbox-норма+IoU, устойчив к низкому FPS; default: {cfg.move_algo})"
+        ),
+    )
+    parser.add_argument(
+        "--iou-threshold",
+        type=float,
+        default=cfg.iou_threshold,
+        help=f"порог IoU для ассоциации людей (move_algo=pose; default: {cfg.iou_threshold})",
+    )
+    parser.add_argument(
         "--orb-features",
         type=int,
         default=cfg.orb_features,
@@ -646,10 +851,15 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     cfg.min_interval_sec = args.min_interval
     cfg.vis_weight = args.vis_weight
     cfg.move_weight = args.move_weight
+    cfg.crowd_alpha = args.crowd_alpha
+    cfg.move_algo = args.move_algo
+    cfg.iou_threshold = args.iou_threshold
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
     cfg.seed = args.seed
     validate_weights(cfg.vis_weight, cfg.move_weight)
+    validate_crowd_alpha(cfg.crowd_alpha)
+    validate_move_algo(cfg.move_algo)
 
 
 if __name__ == "__main__":
