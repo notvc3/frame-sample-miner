@@ -65,7 +65,7 @@ class Config:
     iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
     select_mode: str = "auto"  # режим отбора: threshold | diversity | auto (по интервалу)
     diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в метрике разнообразия
-    frames_keep: float = 0.1  # папка: сколько кадров оставить (>=1 — число, 0<x<1 — доля)
+    frames_keep: float = 0.1  # папка: сколько кадров оставить (>=1 — число, 0<x<1 — доля с людьми)
     frames_min_gap: int = 0  # папка: мин. зазор между отобранными кадрами, в кадрах
     unrelated: bool = False  # кадры папки не связаны (разные сцены) → отбор только diversity
     process_every_n: int = 1
@@ -297,6 +297,19 @@ def aggregate_crowd(per_person: list[float], alpha: float) -> float:
     return sum(per_person) / (n**alpha)
 
 
+def _vis_contrib(conf_row: np.ndarray, visibility_threshold: float) -> float:
+    """Occlusion-штраф одного человека: сумма по точкам ниже порога confidence.
+
+    Чем сильнее точка перекрыта (ниже conf), тем больше вклад. Общий для обоих
+    путей скоринга (score_frame и score_frame_pose), чтобы формула не разъехалась.
+    """
+    penalty = 0.0
+    for conf in conf_row:
+        if conf < visibility_threshold:
+            penalty += (visibility_threshold - float(conf)) * 2.0
+    return penalty
+
+
 def score_frame(
     results: list[Results],
     H_to_prev: np.ndarray | None,
@@ -338,11 +351,8 @@ def score_frame(
                 person_stab_norm = person_raw_norm
 
             if r.keypoints.conf is not None:
-                confs = r.keypoints.conf.cpu().numpy()[i]
-                vis_person = 0.0
-                for conf in confs:
-                    if conf < cfg.visibility_threshold:
-                        vis_person += (cfg.visibility_threshold - float(conf)) * 2.0
+                conf_row = r.keypoints.conf.cpu().numpy()[i]
+                vis_person = _vis_contrib(conf_row, cfg.visibility_threshold)
                 # Полностью видимые люди (vis_person == 0) не идут в N, иначе зрители
                 # без перекрытия разбавляли бы среднее и занижали score кадра.
                 if vis_person > 0:
@@ -444,10 +454,7 @@ def score_frame_pose(
             curr_boxes.append(box)
             curr_poses.append(bbox_normalize(kpts[i], box))
             if confs is not None:
-                vis_person = 0.0
-                for conf in confs[i]:
-                    if conf < cfg.visibility_threshold:
-                        vis_person += (cfg.visibility_threshold - float(conf)) * 2.0
+                vis_person = _vis_contrib(confs[i], cfg.visibility_threshold)
                 if vis_person > 0:
                     vis_contribs.append(vis_person)
 
@@ -770,7 +777,7 @@ def write_run_manifest(
         "elapsed_sec": round(elapsed_sec, 2),
         "video": {
             "path": video_path,
-            "size_bytes": os.path.getsize(video_path) if os.path.exists(video_path) else None,
+            "size_bytes": os.path.getsize(video_path) if os.path.isfile(video_path) else None,
             "fps": fps,
             "total_frames": total_frames,
         },
@@ -942,6 +949,7 @@ def process_video(
                 )
             logger.info("Отбор кадров по разнообразию (diversity)")
             target_count = max(int((total_frames / fps) * cfg.target_fps), 1)
+            target_count = min(target_count, len(frame_poses))  # не больше, чем кадров с людьми
             wanted = select_diverse(frame_poses, vis_scores, target_count, min_interval_frames, cfg)
             # Артефакты/манифест: total = vis (парного move в этом режиме нет),
             # порог неприменим (отбор не пороговый).
@@ -1192,7 +1200,7 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         default=cfg.frames_keep,
         help=(
             f"папка картинок: сколько кадров оставить — >=1 абсолютное число, "
-            f"0<x<1 доля от всех (default: {cfg.frames_keep})"
+            f"0<x<1 доля от кадров с людьми (default: {cfg.frames_keep})"
         ),
     )
     parser.add_argument(

@@ -19,6 +19,7 @@ import pytest
 from framesel import (
     Config,
     VideoProcessingError,
+    _vis_contrib,
     add_settings_args,
     aggregate_crowd,
     apply_settings_args,
@@ -151,6 +152,13 @@ def test_aggregate_crowd_monotonic_in_count():
     four = aggregate_crowd([10.0] * 4, 0.5)
     assert four > one  # толпа ценится выше одиночки
     assert four < 4 * one  # но не в 4 раза (сублинейно)
+
+
+def test_vis_contrib_penalizes_below_threshold():
+    """Occlusion-штраф: точки ниже порога дают (порог-conf)*2, остальные — 0."""
+    assert _vis_contrib([0.5, 0.9], 0.5) == 0.0  # на пороге и выше — без штрафа
+    assert _vis_contrib([0.3, 0.4], 0.5) == pytest.approx((0.2 + 0.1) * 2)  # 0.6
+    assert _vis_contrib([], 0.5) == 0.0
 
 
 def test_aggregate_crowd_empty_and_single():
