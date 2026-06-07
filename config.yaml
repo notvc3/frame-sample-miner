@@ -1,7 +1,7 @@
 # Настройки Frame Sample Miner
 # Значения можно переопределить флагами командной строки
 
-model_path: yolo26n-pose.pt   # путь к весам YOLO-pose (хеш/источник — в models.lock.json)
+model_path: auto              # auto: CPU → yolo26n-pose, GPU → yolo26m-pose. Или явный путь к весам (хеши/источники — в models.lock.json)
 seed: 0                       # seed для воспроизводимости (random/numpy/torch)
 
 target_fps: 1.0               # целевая частота кадров (по части видео с людьми)

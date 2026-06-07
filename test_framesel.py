@@ -35,6 +35,7 @@ from framesel import (
     normalize_scores,
     pose_distance,
     process_video,
+    resolve_model_path,
     resolve_select_mode,
     save_frames,
     save_image_frames,
@@ -330,6 +331,22 @@ def test_resolve_select_mode_auto_by_interval():
     assert resolve_select_mode("diversity", 0.04) == "diversity"
 
 
+def test_resolve_model_path_explicit_untouched():
+    """Явный путь к весам возвращается как есть — авто-выбор его не трогает."""
+    assert resolve_model_path("custom.pt") == "custom.pt"
+    assert resolve_model_path("yolo26n-pose.pt") == "yolo26n-pose.pt"
+
+
+def test_resolve_model_path_auto_by_device(monkeypatch):
+    """auto → MODEL_GPU при наличии CUDA, иначе MODEL_CPU."""
+    import framesel
+
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    assert resolve_model_path("auto") == framesel.MODEL_GPU
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    assert resolve_model_path("auto") == framesel.MODEL_CPU
+
+
 def test_resolve_select_mode_frames_dir():
     """Папка картинок: по умолчанию упорядочена → threshold; unrelated → diversity."""
     # интервал тут не важен (для папки auto смотрит на unrelated, а не на интервал)
@@ -590,7 +607,7 @@ def test_load_config_defaults_when_missing():
     cfg = load_config("definitely_nonexistent_config.yaml")
     assert isinstance(cfg, Config)
     assert cfg.target_fps == 1.0
-    assert cfg.model_path == "yolo26n-pose.pt"
+    assert cfg.model_path == "auto"
     assert cfg.seed == 0
 
 

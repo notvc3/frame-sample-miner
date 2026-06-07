@@ -7,6 +7,13 @@
       "sha256": "eb3bb8268828aeaf515cec23a4bfafd793944a86fe9af94ba7823609c14522a9",
       "size_bytes": 7878574,
       "source_url": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-pose.pt"
+    },
+    {
+      "name": "yolo26m-pose.pt",
+      "task": "pose",
+      "sha256": "2fbf16367022256a226035695c5c389384c6706e8bb8ab8fcd0e7976f05443c4",
+      "size_bytes": 49036866,
+      "source_url": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26m-pose.pt"
     }
   ]
 }

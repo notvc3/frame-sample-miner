@@ -20,16 +20,19 @@ source venv/bin/activate           # Windows: venv\Scripts\activate
 pip install -r requirements.txt    # точные версии; полный lock — requirements.lock.txt
 ```
 
-Веса модели (`yolo26n-pose.pt`) ultralytics скачает автоматически при первом
-запуске, если файла нет. Имя, SHA-256 и источник зафиксированы в
-[`models.lock.json`](models.lock.json) — это «lock-файл» для артефакта модели.
+По умолчанию `model_path: auto` — веса выбираются под железо при старте: на CPU
+лёгкая `yolo26n-pose` (быстрый инференс), на GPU точная `yolo26m-pose` (выше mAP
+поз, на GPU дороже n лишь в ~2.8× по времени кадра). Можно задать явный путь —
+тогда авто-выбор не применяется. Веса ultralytics скачает автоматически при первом
+запуске, если файла нет. Имена, SHA-256 и источники зафиксированы в
+[`models.lock.json`](models.lock.json) — это «lock-файл» для артефактов моделей.
 
 ## Конфигурация
 
 Настройки в [`config.yaml`](config.yaml) (значения по умолчанию — в коде):
 
 ```yaml
-model_path: yolo26n-pose.pt
+model_path: auto              # CPU → yolo26n-pose, GPU → yolo26m-pose (или явный путь)
 seed: 0
 target_fps: 1.0
 min_interval_sec: 0.5
@@ -76,7 +79,7 @@ python framesel.py --help
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `source` | — | Путь к видеофайлу **или папке с картинками** (обязательный) |
-| `--model` | yolo26n-pose.pt | Путь к весам YOLO-pose |
+| `--model` | auto | Веса YOLO-pose: `auto` (CPU→n, GPU→m) или явный путь |
 | `--target-fps` | 1.0 | Целевая частота кадров (видео; по части, где есть люди) |
 | `--min-interval` | 0.5 | Минимальный интервал между кадрами, сек (видео) |
 | `--vis-weight` | 0.5 | Доля visibility-критерия в итоговом score |

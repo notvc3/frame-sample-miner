@@ -34,7 +34,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("framesel")
 
-DEFAULT_MODEL = "yolo26n-pose.pt"
+# Веса по умолчанию выбираются под железо (model_path: auto):
+# CPU — лёгкая yolo26n-pose (быстрый инференс на ядрах);
+# GPU — точная yolo26m-pose (на GPU дороже n всего в ~2.8× по времени кадра,
+# но заметно выше mAP поз; на CPU была бы в ~5× медленнее, потому там n).
+MODEL_CPU = "yolo26n-pose.pt"
+MODEL_GPU = "yolo26m-pose.pt"
+DEFAULT_MODEL = "auto"  # сентинел: resolve_model_path развернёт в MODEL_CPU/MODEL_GPU
 
 # Максимальный интервал между обрабатываемыми кадрами (сек), при котором ещё можно
 # доверять ассоциации треков и move_score. Эмпирическое правило большого пальца для
@@ -184,6 +190,28 @@ def resolve_select_mode(
     if is_frames_dir:
         return "diversity" if unrelated else "threshold"
     return "threshold" if sample_interval_sec <= MAX_SAMPLE_INTERVAL_SEC else "diversity"
+
+
+def resolve_model_path(model_path: str) -> str:
+    """Разрешает "auto" в конкретные веса по железу. Явный путь возвращается как есть.
+
+    auto: есть CUDA → MODEL_GPU (точнее), иначе → MODEL_CPU (легче). Детект делается
+    один раз в родительском процессе (в apply_settings_args, общей для framesel и batch),
+    выбранный путь кладётся в cfg и так же используется воркерами и в run_info.json.
+    Пользовательский --model/config с явным путём приоритетнее и не трогается.
+    """
+    if model_path != "auto":
+        return model_path
+    has_cuda = False
+    try:
+        import torch
+
+        has_cuda = torch.cuda.is_available()
+    except Exception:  # noqa: BLE001 — torch необязателен для разрешения auto
+        pass
+    chosen = MODEL_GPU if has_cuda else MODEL_CPU
+    logger.info("model_path=auto → %s (%s)", chosen, "GPU" if has_cuda else "CPU")
+    return chosen
 
 
 def frames_target_count(n_total: int, frames_keep: float) -> int:
@@ -1235,10 +1263,10 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
 def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     """Переносит значения флагов из args в cfg и валидирует. Общая для framesel и batch.
 
-    Валидация весов здесь (после применения CLI) — единая точка для обоих входов:
-    и framesel, и batch вызывают эту функцию, поэтому в load_config её больше нет.
+    Валидация долей критериев (vis/move) здесь (после применения CLI) — единая точка
+    для обоих входов: и framesel, и batch вызывают эту функцию, поэтому в load_config её больше нет.
     """
-    cfg.model_path = args.model
+    cfg.model_path = resolve_model_path(args.model)
     cfg.target_fps = args.target_fps
     cfg.min_interval_sec = args.min_interval
     cfg.vis_weight = args.vis_weight
