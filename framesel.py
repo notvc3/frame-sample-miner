@@ -64,7 +64,7 @@ class Config:
     move_algo: str = "orb"  # как считать move: "orb" (гомография+треки) или "pose" (bbox-норм+IoU)
     iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
     select_mode: str = "auto"  # режим отбора: threshold | diversity | auto (по интервалу)
-    diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в γ-метрике
+    diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в метрике разнообразия
     frames_keep: float = 0.1  # папка: сколько кадров оставить (>=1 — число, 0<x<1 — доля)
     frames_min_gap: int = 0  # папка: мин. зазор между отобранными кадрами, в кадрах
     unrelated: bool = False  # кадры папки не связаны (разные сцены) → отбор только diversity
@@ -170,7 +170,7 @@ def resolve_select_mode(
     is_frames_dir: bool = False,
     unrelated: bool = False,
 ) -> str:
-    """Разрешает auto в конкретный режим (логика #5). Явный режим возвращается как есть.
+    """Разрешает auto в конкретный режим отбора. Явный режим возвращается как есть.
 
     Видео (is_frames_dir=False): при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC)
     парный порог надёжен → "threshold"; при разреженном — "diversity".
@@ -599,7 +599,7 @@ def match_poses(poses_a: list[np.ndarray], poses_b: list[np.ndarray]) -> list[tu
 
 
 def frame_distance(poses_a: list[np.ndarray], poses_b: list[np.ndarray], cfg: Config) -> float:
-    """γ-расстояние между двумя кадрами по набору поз (для diversity-отбора).
+    """Расстояние между двумя кадрами по набору поз (для отбора по разнообразию).
 
     Сопоставляет людей (match_poses), берёт расстояния по парам, а непарных людей
     (разный состав) штрафует фиксированным diversity_unmatched_penalty. Всё вместе
@@ -834,7 +834,7 @@ def process_video(
 
         if cfg.select_mode == "auto" and diversity:
             logger.info(
-                "Интервал между кадрами %.3f с > %.3f с → авто-режим отбора: diversity (γ)",
+                "Интервал между кадрами %.3f с > %.3f с → авто-режим отбора: diversity",
                 sample_interval_sec,
                 MAX_SAMPLE_INTERVAL_SEC,
             )
@@ -894,7 +894,7 @@ def process_video(
             t_infer += perf() - _t
 
             if diversity:
-                # γ-режим: парный move не нужен — копим только vis и набор поз кадра.
+                # diversity-режим: парный move не нужен — копим только vis и набор поз кадра.
                 _t = perf()
                 vis_score, _move, _boxes, curr_poses = score_frame_pose(results, [], [], cfg)
                 t_score += perf() - _t
@@ -940,7 +940,7 @@ def process_video(
                 raise VideoProcessingError(
                     "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
                 )
-            logger.info("Отбор кадров (diversity, γ)")
+            logger.info("Отбор кадров по разнообразию (diversity)")
             target_count = max(int((total_frames / fps) * cfg.target_fps), 1)
             wanted = select_diverse(frame_poses, vis_scores, target_count, min_interval_frames, cfg)
             # Артефакты/манифест: total = vis (парного move в этом режиме нет),
@@ -997,7 +997,7 @@ def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
     в кадрах. Компенсация камеры гомографией (orb) на дискретном наборе бессмысленна,
     поэтому путь всегда на model.predict и использует только pose/diversity. Режим
     выбирает resolve_select_mode: по умолчанию кадры считаются упорядоченными
-    (threshold на pose), флаг unrelated → diversity (γ).
+    (threshold на pose), флаг unrelated → diversity.
     """
     if not os.path.isdir(frames_dir):
         raise VideoProcessingError(f"Папка не найдена: {frames_dir}")
@@ -1015,12 +1015,24 @@ def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
     output_dir = os.path.join(base_name, "selected_frames")
 
     total_frames = len(files)
-    min_gap = cfg.frames_min_gap
 
     effective_select = resolve_select_mode(
         cfg.select_mode, 0.0, is_frames_dir=True, unrelated=cfg.unrelated
     )
     diversity = effective_select == "diversity"
+
+    # Зазор между отобранными измеряется в индексах кадров и осмыслен только для
+    # упорядоченного набора. У несвязанных кадров (--unrelated) порядок ничего не
+    # значит, поэтому зазор там не применяется.
+    min_gap = cfg.frames_min_gap
+    if cfg.unrelated and min_gap > 0:
+        logger.warning(
+            "--frames-min-gap=%d игнорируется для --unrelated: "
+            "у несвязанных кадров порядок не имеет физического смысла",
+            min_gap,
+        )
+        min_gap = 0
+
     logger.info(
         "Папка картинок: %d кадров, режим отбора=%s, min_gap=%d кадр.",
         total_frames,
@@ -1060,7 +1072,7 @@ def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
 
     target_count = frames_target_count(len(vis_scores), cfg.frames_keep)
     if diversity:
-        logger.info("Отбор кадров (diversity, γ): цель ~%d из %d", target_count, len(vis_scores))
+        logger.info("Отбор по разнообразию: цель ~%d из %d", target_count, len(vis_scores))
         wanted = select_diverse(frame_poses, vis_scores, target_count, min_gap, cfg)
         total_scores = dict(vis_scores)
         threshold = None
@@ -1170,7 +1182,7 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         choices=SELECT_MODES,
         default=cfg.select_mode,
         help=(
-            f"режим отбора: threshold (по score), diversity (γ-разнообразие), "
+            f"режим отбора: threshold (по score), diversity (по разнообразию поз), "
             f"auto (по интервалу между кадрами; default: {cfg.select_mode})"
         ),
     )
@@ -1196,7 +1208,7 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         "--unrelated",
         action="store_true",
         default=cfg.unrelated,
-        help="кадры папки не связаны (разные сцены) → отбор только diversity (γ)",
+        help="кадры папки не связаны (разные сцены) → отбор только diversity",
     )
     parser.add_argument(
         "--orb-features",

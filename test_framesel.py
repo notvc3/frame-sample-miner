@@ -172,7 +172,7 @@ def test_validate_crowd_alpha():
         validate_crowd_alpha(float("inf"))
 
 
-# ---- move_algo=pose: bbox-нормировка, IoU, ассоциация (#2 + #3) ----
+# ---- move_algo=pose: bbox-нормировка, IoU, ассоциация ----
 
 
 def test_bbox_normalize_basic():
@@ -235,7 +235,7 @@ def test_validate_move_algo():
         validate_move_algo("magic")
 
 
-# ---- γ-diversity: метрика и farthest-point отбор (#4) ----
+# ---- diversity: расстояние между кадрами и farthest-point отбор ----
 
 
 def test_pose_distance_zero_and_positive():
