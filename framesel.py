@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import logging
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -63,6 +65,9 @@ class Config:
     iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
     select_mode: str = "auto"  # режим отбора: threshold | diversity | auto (по интервалу)
     diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в γ-метрике
+    frames_keep: float = 0.1  # папка: сколько кадров оставить (>=1 — число, 0<x<1 — доля)
+    frames_min_gap: int = 0  # папка: мин. зазор между отобранными кадрами, в кадрах
+    unrelated: bool = False  # кадры папки не связаны (разные сцены) → отбор только diversity
     process_every_n: int = 1
     max_frames: int = 0  # 0 = без лимита; задаётся только бенчем (bench.py), не из CLI/конфига
     save_outputs: bool = True  # бенч ставит False — мерить вычисление без записи кадров/JSON
@@ -94,6 +99,9 @@ def load_config(path: str = "config.yaml") -> Config:
         diversity_unmatched_penalty=float(
             raw.get("diversity_unmatched_penalty", d.diversity_unmatched_penalty)
         ),
+        frames_keep=float(raw.get("frames_keep", d.frames_keep)),
+        frames_min_gap=int(raw.get("frames_min_gap", d.frames_min_gap)),
+        unrelated=bool(raw.get("unrelated", d.unrelated)),
         process_every_n=int(raw.get("process_every_n", d.process_every_n)),
         inference_size=tuple(raw.get("inference_size", d.inference_size)),
         orb_features=int(raw.get("orb_features", d.orb_features)),
@@ -139,6 +147,7 @@ def validate_crowd_alpha(crowd_alpha: float) -> None:
 
 MOVE_ALGOS = ("orb", "pose")
 SELECT_MODES = ("auto", "threshold", "diversity")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")  # расширения для входа «папка картинок»
 
 
 def validate_move_algo(move_algo: str) -> None:
@@ -155,16 +164,44 @@ def validate_select_mode(select_mode: str) -> None:
         )
 
 
-def resolve_select_mode(select_mode: str, sample_interval_sec: float) -> str:
-    """Разрешает auto в конкретный режим по интервалу между кадрами (логика #5).
+def resolve_select_mode(
+    select_mode: str,
+    sample_interval_sec: float,
+    is_frames_dir: bool = False,
+    unrelated: bool = False,
+) -> str:
+    """Разрешает auto в конкретный режим (логика #5). Явный режим возвращается как есть.
 
-    auto: при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC) парный порог надёжен →
-    "threshold"; при разреженном (низкий FPS / большой process_every_n) парный move
-    деградирует → "diversity". Явно заданный режим возвращается как есть.
+    Видео (is_frames_dir=False): при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC)
+    парный порог надёжен → "threshold"; при разреженном — "diversity".
+
+    Папка картинок (is_frames_dir=True): по умолчанию кадры считаются упорядоченными
+    (один источник, «первый кадр каждой секунды») → парный "threshold" (на pose).
+    Флаг unrelated помечает разные сцены без непрерывности → "diversity".
     """
     if select_mode != "auto":
         return select_mode
+    if is_frames_dir:
+        return "diversity" if unrelated else "threshold"
     return "threshold" if sample_interval_sec <= MAX_SAMPLE_INTERVAL_SEC else "diversity"
+
+
+def frames_target_count(n_total: int, frames_keep: float) -> int:
+    """Сколько кадров оставить из папки (покадрово, без выдуманного fps).
+
+    frames_keep >= 1  → абсолютное число кадров (округляется, ограничивается n_total);
+    0 < frames_keep < 1 → доля от всех кадров. Результат всегда в [1, n_total].
+    """
+    target = int(frames_keep) if frames_keep >= 1 else int(n_total * frames_keep)
+    return max(1, min(target, n_total))
+
+
+def validate_frames_args(frames_keep: float, frames_min_gap: int) -> None:
+    """Проверяет покадровые параметры папки: доля/число > 0, зазор >= 0."""
+    if not math.isfinite(frames_keep) or frames_keep <= 0:
+        raise ValueError(f"frames_keep должен быть конечным и > 0: {frames_keep}")
+    if frames_min_gap < 0:
+        raise ValueError(f"frames_min_gap не может быть отрицательным: {frames_min_gap}")
 
 
 def set_seed(seed: int) -> None:
@@ -479,25 +516,18 @@ def selected_indices(
     return result
 
 
-def select_frames(
+def select_threshold(
     total_scores: dict[int, float],
-    fps: float,
+    target_count: int,
     min_interval_frames: int,
-    target_fps: float,
-    total_frames: int,
 ) -> float:
-    """Подбирает порог score под целевую частоту ~target_fps кадров/сек.
+    """Подбирает наибольший порог score, при котором отобранных кадров всё ещё >= target_count.
 
-    Идёт от низкого порога к высокому и возвращает наибольший порог, при котором
-    отобранных кадров всё ещё >= target_count, — так фактическое число кадров
-    оказывается ближайшим к целевому сверху. Если цель недостижима из-за
-    min-интервала, возвращает минимальный порог (максимум кадров).
-
-    target_count считается от реальной длительности видео (total_frames/fps): при
-    process_every_n>1 в total_scores попадает меньше кадров, и len(total_scores)/fps
-    занижало бы длительность.
+    Идёт от низкого порога к высокому — так фактическое число кадров оказывается
+    ближайшим к целевому сверху. Если цель недостижима из-за min-интервала,
+    возвращает минимальный порог (максимум кадров). Ядро отбора по порогу,
+    независимое от того, как посчитан target_count (видео — от fps, папка — от доли).
     """
-    target_count = max(int((total_frames / fps) * target_fps), 1)
     score_min = min(total_scores.values())
     score_max = max(total_scores.values())
     step = (score_max - score_min) / 1000
@@ -520,6 +550,23 @@ def select_frames(
         f"Не удалось подобрать порог за 2001 итераций "
         f"(target={target_count}, range=[{score_min:.1f}, {score_max:.1f}])"
     )
+
+
+def select_frames(
+    total_scores: dict[int, float],
+    fps: float,
+    min_interval_frames: int,
+    target_fps: float,
+    total_frames: int,
+) -> float:
+    """Подбирает порог под целевую частоту ~target_fps кадров/сек (путь видео).
+
+    target_count считается от реальной длительности видео (total_frames/fps): при
+    process_every_n>1 в total_scores попадает меньше кадров, и len(total_scores)/fps
+    занижало бы длительность. Сам подбор порога — в select_threshold.
+    """
+    target_count = max(int((total_frames / fps) * target_fps), 1)
+    return select_threshold(total_scores, target_count, min_interval_frames)
 
 
 def pose_distance(pose_a: np.ndarray, pose_b: np.ndarray) -> float:
@@ -661,6 +708,22 @@ def save_frames(
     return save_frames_at(cap, wanted, output_dir)
 
 
+def save_image_frames(files: list[str], wanted: list[int], output_dir: str) -> list[int]:
+    """Копирует отобранные исходные картинки (по индексам) в output_dir.
+
+    Для входа «папка картинок»: исходники уже файлы, поэтому копируем их, а не
+    перекодируем (без потери качества). Имя нормализуем в frame_<idx>.<ext>.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    saved: list[int] = []
+    for idx in sorted(wanted):
+        src = files[idx]
+        ext = os.path.splitext(src)[1] or ".jpg"
+        shutil.copy2(src, os.path.join(output_dir, f"frame_{idx:06d}{ext}"))
+        saved.append(idx)
+    return saved
+
+
 def save_json(
     base_dir: str,
     saved_indices: list[int],
@@ -686,7 +749,7 @@ def write_run_manifest(
     base_dir: str,
     video_path: str,
     cfg: Config,
-    fps: float,
+    fps: float | None,
     total_frames: int,
     frames_processed: int,
     total_scores: dict[int, float],
@@ -926,6 +989,117 @@ def process_video(
     logger.info("Отобрано кадров: %d / %d обработано", len(saved_indices), frames_scored)
 
 
+def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
+    """Обрабатывает папку картинок (например «первый кадр каждой секунды» из видео).
+
+    Кадры — дискретный набор без оси времени, поэтому никакого fps: число кадров
+    задаётся покадрово (frames_keep — доля или абсолютное число), зазор — frames_min_gap
+    в кадрах. Компенсация камеры гомографией (orb) на дискретном наборе бессмысленна,
+    поэтому путь всегда на model.predict и использует только pose/diversity. Режим
+    выбирает resolve_select_mode: по умолчанию кадры считаются упорядоченными
+    (threshold на pose), флаг unrelated → diversity (γ).
+    """
+    if not os.path.isdir(frames_dir):
+        raise VideoProcessingError(f"Папка не найдена: {frames_dir}")
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.perf_counter()
+
+    files = sorted(
+        p for p in glob.glob(os.path.join(frames_dir, "*")) if p.lower().endswith(IMAGE_EXTS)
+    )
+    if not files:
+        raise VideoProcessingError(f"В папке нет картинок ({', '.join(IMAGE_EXTS)}): {frames_dir}")
+
+    base_name = frames_dir.rstrip("/\\") + "_selected"
+    output_dir = os.path.join(base_name, "selected_frames")
+
+    total_frames = len(files)
+    min_gap = cfg.frames_min_gap
+
+    effective_select = resolve_select_mode(
+        cfg.select_mode, 0.0, is_frames_dir=True, unrelated=cfg.unrelated
+    )
+    diversity = effective_select == "diversity"
+    logger.info(
+        "Папка картинок: %d кадров, режим отбора=%s, min_gap=%d кадр.",
+        total_frames,
+        effective_select,
+        min_gap,
+    )
+
+    prev_boxes: list[np.ndarray] = []
+    prev_poses: list[np.ndarray] = []
+    vis_scores: dict[int, float] = {}
+    move_scores: dict[int, float] = {}
+    frame_poses: dict[int, list[np.ndarray]] = {}
+
+    for idx, path in enumerate(files):
+        frame = cv2.imread(path)
+        if frame is None:
+            logger.warning("Пропуск нечитаемой картинки: %s", path)
+            continue
+        frame_small = cv2.resize(frame, cfg.inference_size)
+        if idx % 10 == 0:
+            logger.info("Обработка кадра %d / %d", idx, total_frames)
+
+        results = model.predict(frame_small, verbose=False)
+        if diversity:
+            vis_score, _move, _boxes, curr_poses = score_frame_pose(results, [], [], cfg)
+            vis_scores[idx] = vis_score
+            frame_poses[idx] = curr_poses
+        else:  # threshold + pose
+            vis_score, move_score, prev_boxes, prev_poses = score_frame_pose(
+                results, prev_boxes, prev_poses, cfg
+            )
+            vis_scores[idx] = vis_score
+            move_scores[idx] = move_score
+
+    if not vis_scores:
+        raise VideoProcessingError("Не удалось обработать ни одного кадра (YOLO не нашёл людей?)")
+
+    target_count = frames_target_count(len(vis_scores), cfg.frames_keep)
+    if diversity:
+        logger.info("Отбор кадров (diversity, γ): цель ~%d из %d", target_count, len(vis_scores))
+        wanted = select_diverse(frame_poses, vis_scores, target_count, min_gap, cfg)
+        total_scores = dict(vis_scores)
+        threshold = None
+    else:
+        total_scores = normalize_scores(vis_scores, move_scores, cfg.vis_weight, cfg.move_weight)
+        logger.info("Отбор кадров (threshold): цель ~%d из %d", target_count, len(vis_scores))
+        threshold = select_threshold(total_scores, target_count, min_gap)
+        wanted = selected_indices(total_scores, threshold, min_gap)
+
+    if not cfg.save_outputs:
+        return
+
+    logger.info("Сохранение")
+    saved_indices = save_image_frames(files, wanted, output_dir)
+    save_json(base_name, saved_indices, vis_scores, move_scores, total_scores)
+    write_run_manifest(
+        base_name,
+        frames_dir,
+        cfg,
+        None,
+        total_frames,
+        len(vis_scores),
+        total_scores,
+        threshold,
+        saved_indices,
+        time.perf_counter() - t0,
+        started_at,
+    )
+    logger.info("Отобрано кадров: %d / %d обработано", len(saved_indices), len(vis_scores))
+
+
+def process_source(source: str, model: YOLO, cfg: Config) -> None:
+    """Диспетчер входа: папка картинок → process_frames_dir, иначе видеофайл → process_video."""
+    if os.path.isdir(source):
+        process_frames_dir(source, model, cfg)
+    else:
+        process_video(source, model, cfg)
+
+
 def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
     """Добавляет флаги, переопределяющие настройки cfg. Общие для framesel и batch.
 
@@ -1001,6 +1175,30 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         ),
     )
     parser.add_argument(
+        "--frames-keep",
+        type=float,
+        default=cfg.frames_keep,
+        help=(
+            f"папка картинок: сколько кадров оставить — >=1 абсолютное число, "
+            f"0<x<1 доля от всех (default: {cfg.frames_keep})"
+        ),
+    )
+    parser.add_argument(
+        "--frames-min-gap",
+        type=int,
+        default=cfg.frames_min_gap,
+        help=(
+            f"папка картинок: мин. зазор между отобранными, в кадрах "
+            f"(default: {cfg.frames_min_gap})"
+        ),
+    )
+    parser.add_argument(
+        "--unrelated",
+        action="store_true",
+        default=cfg.unrelated,
+        help="кадры папки не связаны (разные сцены) → отбор только diversity (γ)",
+    )
+    parser.add_argument(
         "--orb-features",
         type=int,
         default=cfg.orb_features,
@@ -1029,6 +1227,9 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     cfg.move_algo = args.move_algo
     cfg.iou_threshold = args.iou_threshold
     cfg.select_mode = args.select
+    cfg.frames_keep = args.frames_keep
+    cfg.frames_min_gap = args.frames_min_gap
+    cfg.unrelated = args.unrelated
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
     cfg.seed = args.seed
@@ -1036,6 +1237,7 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     validate_crowd_alpha(cfg.crowd_alpha)
     validate_move_algo(cfg.move_algo)
     validate_select_mode(cfg.select_mode)
+    validate_frames_args(cfg.frames_keep, cfg.frames_min_gap)
 
 
 if __name__ == "__main__":
@@ -1043,9 +1245,9 @@ if __name__ == "__main__":
 
     cfg = load_config()
     parser = argparse.ArgumentParser(
-        description="Отбор ключевых кадров из видео с компенсацией движения камеры"
+        description="Отбор ключевых кадров из видео или папки картинок"
     )
-    parser.add_argument("video", help="путь к видеофайлу")
+    parser.add_argument("source", help="путь к видеофайлу ИЛИ папке с картинками")
     add_settings_args(parser, cfg)
     args = parser.parse_args()
 
@@ -1060,7 +1262,7 @@ if __name__ == "__main__":
     model = YOLO(cfg.model_path)
 
     try:
-        process_video(args.video, model, cfg)
+        process_source(args.source, model, cfg)
     except VideoProcessingError as exc:
         logger.error("%s", exc)
         sys.exit(1)

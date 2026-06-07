@@ -27,6 +27,7 @@ from framesel import (
     compute_homography,
     file_sha256,
     frame_distance,
+    frames_target_count,
     iou,
     load_config,
     match_poses,
@@ -35,11 +36,14 @@ from framesel import (
     process_video,
     resolve_select_mode,
     save_frames,
+    save_image_frames,
     score_frame,
     select_diverse,
     select_frames,
+    select_threshold,
     selected_indices,
     validate_crowd_alpha,
+    validate_frames_args,
     validate_move_algo,
     validate_select_mode,
     validate_weights,
@@ -318,6 +322,68 @@ def test_resolve_select_mode_auto_by_interval():
     assert resolve_select_mode("diversity", 0.04) == "diversity"
 
 
+def test_resolve_select_mode_frames_dir():
+    """Папка картинок: по умолчанию упорядочена → threshold; unrelated → diversity."""
+    # интервал тут не важен (для папки auto смотрит на unrelated, а не на интервал)
+    assert resolve_select_mode("auto", 1.0, is_frames_dir=True, unrelated=False) == "threshold"
+    assert resolve_select_mode("auto", 1.0, is_frames_dir=True, unrelated=True) == "diversity"
+    # явный режим важнее флага unrelated
+    assert resolve_select_mode("threshold", 1.0, is_frames_dir=True, unrelated=True) == "threshold"
+
+
+# ---- save_image_frames (вход «папка картинок») ----
+
+
+def test_save_image_frames_copies_selected(tmp_path):
+    """Копируются только отобранные исходные картинки, имена нормализуются."""
+    src_dir = tmp_path / "frames"
+    src_dir.mkdir()
+    files = []
+    for i in range(4):
+        f = src_dir / f"img_{i}.png"
+        f.write_bytes(b"fake-png-" + bytes([i]))  # содержимое не важно — копирование байтовое
+        files.append(str(f))
+
+    out = tmp_path / "out"
+    saved = save_image_frames(files, wanted=[2, 0], output_dir=str(out))
+
+    assert saved == [0, 2]  # отсортированы
+    names = sorted(p.name for p in out.iterdir())
+    assert names == ["frame_000000.png", "frame_000002.png"]
+    # содержимое сохранено как есть (копия, не перекодирование)
+    assert (out / "frame_000002.png").read_bytes() == b"fake-png-" + bytes([2])
+
+
+def test_frames_target_count_fraction_and_absolute():
+    """frames_keep: >=1 — число кадров, 0<x<1 — доля; результат клампится в [1, n]."""
+    assert frames_target_count(100, 0.1) == 10  # доля 10%
+    assert frames_target_count(100, 0.5) == 50
+    assert frames_target_count(100, 30) == 30  # абсолютное число
+    assert frames_target_count(100, 500) == 100  # больше, чем есть → все
+    assert frames_target_count(100, 0.0001) == 1  # минимум 1, не ноль
+
+
+def test_validate_frames_args():
+    """Доля/число кадров > 0 и конечно; зазор >= 0."""
+    validate_frames_args(0.1, 0)
+    validate_frames_args(30, 5)
+    with pytest.raises(ValueError):
+        validate_frames_args(0.0, 0)  # доля 0
+    with pytest.raises(ValueError):
+        validate_frames_args(-1.0, 0)
+    with pytest.raises(ValueError):
+        validate_frames_args(float("inf"), 0)
+    with pytest.raises(ValueError):
+        validate_frames_args(0.1, -1)  # отрицательный зазор
+
+
+def test_select_threshold_meets_target():
+    """Ядро отбора по порогу под явный target_count (общее для видео и папки)."""
+    scores = {i: float(i * 10) for i in range(10)}  # 0,10,...,90
+    threshold = select_threshold(scores, target_count=2, min_interval_frames=0)
+    assert selected_indices(scores, threshold, min_interval_frames=0) == [8, 9]
+
+
 # ---- общий CLI (framesel + batch) ----
 
 
@@ -381,6 +447,23 @@ def test_select_flag_roundtrip_and_choices():
 
     with pytest.raises(SystemExit):  # choices=SELECT_MODES
         parser.parse_args(["--select", "nope"])
+
+
+def test_frames_flags_roundtrip_and_validation():
+    """--frames-keep/--frames-min-gap/--unrelated применяются и валидируются."""
+    cfg = Config()
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+
+    apply_settings_args(
+        cfg, parser.parse_args(["--frames-keep", "0.25", "--frames-min-gap", "3", "--unrelated"])
+    )
+    assert cfg.frames_keep == 0.25
+    assert cfg.frames_min_gap == 3
+    assert cfg.unrelated is True
+
+    with pytest.raises(ValueError):
+        apply_settings_args(cfg, parser.parse_args(["--frames-keep", "0"]))
 
 
 # ---- selected_indices ----
