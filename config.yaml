@@ -18,16 +18,17 @@ move_weight: 0.5              # доля movement (изменение позы)
 # влияет), 0.5 = между (больше людей → выше, но с убывающей отдачей).
 crowd_alpha: 0.5
 
-# Алгоритм movement-критерия:
+# Алгоритм movement-критерия (для видео):
+#   auto — orb при плотном интервале кадров, pose при разрежённом (по process_every_n/fps);
 #   orb  — компенсация камеры гомографией + ассоциация по track-id (для плотного видео);
 #   pose — поза, нормированная по bbox, + ассоциация по IoU (устойчив к низкому FPS).
-move_algo: orb
+move_algo: auto
 iou_threshold: 0.3            # порог IoU для ассоциации людей между кадрами (move_algo=pose)
 
 # Режим отбора кадров:
 #   threshold — по порогу score (классический парный путь);
-#   diversity — отбор по разнообразию поз (farthest-point), устойчив к низкому FPS;
-#   auto      — по интервалу между кадрами: threshold при плотном, diversity при разреженном.
+#   diversity — отбор по разнообразию поз (farthest-point);
+#   auto      — видео и упорядоченные фото → threshold; папка с --unrelated → diversity.
 select_mode: auto
 diversity_unmatched_penalty: 0.5   # штраф за непарного человека в метрике разнообразия (масштаб позы)
 

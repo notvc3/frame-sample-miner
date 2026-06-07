@@ -36,6 +36,7 @@ from framesel import (
     pose_distance,
     process_video,
     resolve_model_path,
+    resolve_move_algo,
     resolve_select_mode,
     save_frames,
     save_image_frames,
@@ -238,6 +239,7 @@ def test_associate_by_iou_empty_prev():
 
 def test_validate_move_algo():
     """move_algo — только из известного множества."""
+    validate_move_algo("auto")
     validate_move_algo("orb")
     validate_move_algo("pose")
     with pytest.raises(ValueError):
@@ -323,12 +325,20 @@ def test_validate_select_mode():
         validate_select_mode("nope")
 
 
-def test_resolve_select_mode_auto_by_interval():
-    """auto: плотный интервал → threshold, разреженный → diversity; явное — как есть."""
-    assert resolve_select_mode("auto", 0.04) == "threshold"  # < MAX_SAMPLE_INTERVAL_SEC
-    assert resolve_select_mode("auto", 1.0) == "diversity"  # > MAX_SAMPLE_INTERVAL_SEC
-    assert resolve_select_mode("threshold", 1.0) == "threshold"  # явное не трогаем
-    assert resolve_select_mode("diversity", 0.04) == "diversity"
+def test_resolve_select_mode_auto_video_is_threshold():
+    """Видео: auto всегда → threshold (для разреженного переключается move_algo, не режим)."""
+    assert resolve_select_mode("auto") == "threshold"
+    assert resolve_select_mode("threshold") == "threshold"  # явное не трогаем
+    assert resolve_select_mode("diversity") == "diversity"
+
+
+def test_resolve_move_algo():
+    """auto на видео: плотный интервал → orb, разреженный → pose; папка → всегда pose."""
+    assert resolve_move_algo("auto", 0.04) == "orb"  # <= MAX_SAMPLE_INTERVAL_SEC
+    assert resolve_move_algo("auto", 1.0) == "pose"  # > MAX_SAMPLE_INTERVAL_SEC
+    assert resolve_move_algo("auto", 0.04, is_frames_dir=True) == "pose"  # папка — всегда pose
+    assert resolve_move_algo("orb", 1.0) == "orb"  # явное не трогаем (даже на разреженном)
+    assert resolve_move_algo("pose", 0.04) == "pose"
 
 
 def test_resolve_model_path_explicit_untouched():
@@ -350,10 +360,10 @@ def test_resolve_model_path_auto_by_device(monkeypatch):
 def test_resolve_select_mode_frames_dir():
     """Папка картинок: по умолчанию упорядочена → threshold; unrelated → diversity."""
     # интервал тут не важен (для папки auto смотрит на unrelated, а не на интервал)
-    assert resolve_select_mode("auto", 1.0, is_frames_dir=True, unrelated=False) == "threshold"
-    assert resolve_select_mode("auto", 1.0, is_frames_dir=True, unrelated=True) == "diversity"
+    assert resolve_select_mode("auto", is_frames_dir=True, unrelated=False) == "threshold"
+    assert resolve_select_mode("auto", is_frames_dir=True, unrelated=True) == "diversity"
     # явный режим важнее флага unrelated
-    assert resolve_select_mode("threshold", 1.0, is_frames_dir=True, unrelated=True) == "threshold"
+    assert resolve_select_mode("threshold", is_frames_dir=True, unrelated=True) == "threshold"
 
 
 # ---- save_image_frames (вход «папка картинок») ----
@@ -449,7 +459,8 @@ def test_crowd_alpha_flag_roundtrip_and_validation():
 
 
 def test_move_algo_flag_roundtrip_and_choices():
-    """--move-algo переопределяет cfg; неизвестное значение отвергает argparse."""
+    """--move-algo переопределяет cfg; дефолт — auto; неизвестное значение отвергает argparse."""
+    assert Config().move_algo == "auto"  # дефолт — авто-выбор по интервалу
     cfg = Config()
     parser = argparse.ArgumentParser()
     add_settings_args(parser, cfg)

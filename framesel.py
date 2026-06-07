@@ -67,7 +67,7 @@ class Config:
     vis_weight: float = 0.5
     move_weight: float = 0.5
     crowd_alpha: float = 0.5  # показатель N**alpha для свёртки вкладов людей в score кадра
-    move_algo: str = "orb"  # как считать move: "orb" (гомография+треки) или "pose" (bbox-норм+IoU)
+    move_algo: str = "auto"  # алгоритм move: auto | orb (гомография+треки) | pose (bbox-норм+IoU)
     iou_threshold: float = 0.3  # порог IoU для ассоциации людей между кадрами (move_algo=pose)
     select_mode: str = "auto"  # режим отбора: threshold | diversity | auto (по интервалу)
     diversity_unmatched_penalty: float = 0.5  # штраф за непарного человека в метрике разнообразия
@@ -151,13 +151,13 @@ def validate_crowd_alpha(crowd_alpha: float) -> None:
         raise ValueError(f"crowd_alpha не может быть отрицательным: {crowd_alpha}")
 
 
-MOVE_ALGOS = ("orb", "pose")
+MOVE_ALGOS = ("auto", "orb", "pose")
 SELECT_MODES = ("auto", "threshold", "diversity")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")  # расширения для входа «папка картинок»
 
 
 def validate_move_algo(move_algo: str) -> None:
-    """Проверяет, что выбран известный алгоритм move (orb или pose)."""
+    """Проверяет, что выбран известный алгоритм move (auto/orb/pose)."""
     if move_algo not in MOVE_ALGOS:
         raise ValueError(f"move_algo должен быть одним из {MOVE_ALGOS}, получено: {move_algo!r}")
 
@@ -172,24 +172,41 @@ def validate_select_mode(select_mode: str) -> None:
 
 def resolve_select_mode(
     select_mode: str,
-    sample_interval_sec: float,
     is_frames_dir: bool = False,
     unrelated: bool = False,
 ) -> str:
     """Разрешает auto в конкретный режим отбора. Явный режим возвращается как есть.
 
-    Видео (is_frames_dir=False): при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC)
-    парный порог надёжен → "threshold"; при разреженном — "diversity".
+    Видео (is_frames_dir=False): auto всегда → "threshold". Для разреженного видео
+    переключается не режим отбора, а алгоритм move (см. resolve_move_algo).
 
     Папка картинок (is_frames_dir=True): по умолчанию кадры считаются упорядоченными
-    (один источник, «первый кадр каждой секунды») → парный "threshold" (на pose).
-    Флаг unrelated помечает разные сцены без непрерывности → "diversity".
+    (один источник, «первый кадр каждой секунды») → "threshold" (на pose). Флаг
+    unrelated помечает разные сцены без непрерывности → "diversity" — единственный
+    случай diversity по умолчанию.
     """
     if select_mode != "auto":
         return select_mode
     if is_frames_dir:
         return "diversity" if unrelated else "threshold"
-    return "threshold" if sample_interval_sec <= MAX_SAMPLE_INTERVAL_SEC else "diversity"
+    return "threshold"
+
+
+def resolve_move_algo(
+    move_algo: str, sample_interval_sec: float, is_frames_dir: bool = False
+) -> str:
+    """Разрешает auto в orb/pose. Явный алгоритм возвращается как есть.
+
+    Папка картинок → всегда "pose": гомография между дискретными фото бессмысленна.
+    Видео: при плотном интервале (<= MAX_SAMPLE_INTERVAL_SEC) надёжнее "orb" (богаче
+    сигнал — перемещение по сцене + поза); при разреженном orb деградирует → "pose".
+    Интервал = process_every_n / fps, поэтому учитывается и прореживание кадров.
+    """
+    if move_algo != "auto":
+        return move_algo
+    if is_frames_dir:
+        return "pose"
+    return "orb" if sample_interval_sec <= MAX_SAMPLE_INTERVAL_SEC else "pose"
 
 
 def resolve_model_path(model_path: str) -> str:
@@ -860,27 +877,29 @@ def process_video(
         min_interval_frames = int(cfg.min_interval_sec * fps)
 
         sample_interval_sec = cfg.process_every_n / fps
-        effective_select = resolve_select_mode(cfg.select_mode, sample_interval_sec)
+        effective_select = resolve_select_mode(cfg.select_mode)
+        effective_move_algo = resolve_move_algo(cfg.move_algo, sample_interval_sec)
         diversity = effective_select == "diversity"
         # Трекер (model.track) нужен только пути threshold+orb — он читает boxes.id.
         # pose ассоциирует по IoU, diversity вообще не сопоставляет по соседям → им
         # хватает predict без трекера (быстрее, детерминированнее).
-        use_tracker = effective_select == "threshold" and cfg.move_algo == "orb"
+        use_tracker = effective_select == "threshold" and effective_move_algo == "orb"
 
-        if cfg.select_mode == "auto" and diversity:
+        if cfg.move_algo == "auto" and not diversity:
             logger.info(
-                "Интервал между кадрами %.3f с > %.3f с → авто-режим отбора: diversity",
+                "Видео: интервал %.3f с → авто move_algo=%s",
                 sample_interval_sec,
-                MAX_SAMPLE_INTERVAL_SEC,
+                effective_move_algo,
             )
-        # Предупреждение — только для threshold+orb: оно про деградацию ассоциации
-        # треков. pose/diversity к большому интервалу устойчивы — не пугаем.
+        # Предупреждение — когда orb выбран ЯВНО на разреженном видео: оно про
+        # деградацию ассоциации треков. (move_algo=auto на разреженном уже сам уходит
+        # в pose, поэтому сюда не попадает — пугать незачем.)
         if use_tracker and sample_interval_sec > MAX_SAMPLE_INTERVAL_SEC:
             logger.warning(
                 "Интервал между обрабатываемыми кадрами %.3f с > порога %.3f с "
                 "(fps=%.1f, process_every_n=%d): при таком интервале ассоциация треков "
                 "(model.track) деградирует и move_score может быть неточным. "
-                "Причина — низкий fps видео и/или process_every_n>1",
+                "Используйте --move-algo pose или --move-algo auto",
                 sample_interval_sec,
                 MAX_SAMPLE_INTERVAL_SEC,
                 fps,
@@ -935,7 +954,7 @@ def process_video(
                 t_score += perf() - _t
                 vis_scores[frame_count] = vis_score
                 frame_poses[frame_count] = curr_poses
-            elif cfg.move_algo == "orb":
+            elif effective_move_algo == "orb":
                 _t = perf()
                 H_to_prev, prev_kp, prev_des = compute_homography(
                     frame_small, results, orb, bf, prev_kp, prev_des, cfg
@@ -1053,7 +1072,7 @@ def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
     total_frames = len(files)
 
     effective_select = resolve_select_mode(
-        cfg.select_mode, 0.0, is_frames_dir=True, unrelated=cfg.unrelated
+        cfg.select_mode, is_frames_dir=True, unrelated=cfg.unrelated
     )
     diversity = effective_select == "diversity"
 
@@ -1203,8 +1222,9 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         choices=MOVE_ALGOS,
         default=cfg.move_algo,
         help=(
-            f"алгоритм movement: orb (гомография+треки, для плотного видео) или "
-            f"pose (bbox-норма+IoU, устойчив к низкому FPS; default: {cfg.move_algo})"
+            f"алгоритм movement (для видео): auto (orb при плотном FPS, pose при "
+            f"разрежённом), orb (гомография+треки), pose (bbox-норма+IoU); "
+            f"default: {cfg.move_algo}"
         ),
     )
     parser.add_argument(
@@ -1219,7 +1239,8 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
         default=cfg.select_mode,
         help=(
             f"режим отбора: threshold (по score), diversity (по разнообразию поз), "
-            f"auto (по интервалу между кадрами; default: {cfg.select_mode})"
+            f"auto (видео/упоряд. фото → threshold, --unrelated → diversity; "
+            f"default: {cfg.select_mode})"
         ),
     )
     parser.add_argument(
