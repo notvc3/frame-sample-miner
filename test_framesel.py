@@ -348,12 +348,23 @@ def test_resolve_model_path_explicit_untouched():
 
 
 def test_resolve_model_path_auto_by_device(monkeypatch):
-    """auto → MODEL_GPU при наличии CUDA, иначе MODEL_CPU."""
+    """auto → MODEL_GPU при наличии CUDA, иначе MODEL_CPU.
+
+    Тест остаётся torch-free (как и весь CI): вместо monkeypatch по реальному
+    torch.cuda (он требует импортировать torch и падает в CI без него) подсовываем
+    фейковый модуль torch в sys.modules — resolve_model_path импортирует его.
+    """
+    import sys
+    import types
+
     import framesel
 
-    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: True)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
     assert resolve_model_path("auto") == framesel.MODEL_GPU
-    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+
+    fake_torch.cuda.is_available = lambda: False
     assert resolve_model_path("auto") == framesel.MODEL_CPU
 
 
