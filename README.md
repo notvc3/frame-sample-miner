@@ -49,9 +49,17 @@ python framesel.py vids/dig3.mp4
 # С настройками
 python framesel.py vids/dig3.mp4 --target-fps 2.0 --model yolo26n-pose.pt
 
+# Сместить отбор в сторону движения (movement важнее перекрытия точек)
+python framesel.py vids/dig3.mp4 --vis-weight 0.3 --move-weight 0.7
+
 # Справка
 python framesel.py --help
 ```
+
+Итоговый score кадра — взвешенная сумма двух критериев, каждый нормирован в
+`[0, 100]`: `total = vis_weight·vis + move_weight·move`. Доли делятся на свою
+сумму, поэтому важно только соотношение (`0.7/0.3` == `7/3`); при равных весах
+`0.5/0.5` критерии влияют поровну (поведение по умолчанию).
 
 ### Параметры
 
@@ -61,6 +69,8 @@ python framesel.py --help
 | `--model` | yolo26n-pose.pt | Путь к весам YOLO-pose |
 | `--target-fps` | 1.0 | Целевая частота кадров (по части видео, где есть люди) |
 | `--min-interval` | 0.5 | Минимальный интервал между кадрами, сек |
+| `--vis-weight` | 0.5 | Доля visibility-критерия в итоговом score |
+| `--move-weight` | 0.5 | Доля movement-критерия в итоговом score |
 | `--process-every` | 1 | Обрабатывать каждый N-й кадр (см. «Ограничения») |
 | `--orb-features` | 300 | Число ORB-фич для гомографии |
 | `--seed` | 0 | Seed для воспроизводимости |

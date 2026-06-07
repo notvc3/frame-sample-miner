@@ -24,15 +24,17 @@ from framesel import (
     normalize_scores,
     process_video,
     save_frames,
+    score_frame,
     select_frames,
     selected_indices,
+    validate_weights,
 )
 
 # ---- normalize_scores ----
 
 
 def test_normalize_scores_basic():
-    """Два кадра с разными значениями — оба должны попасть в [0, 100]."""
+    """Дефолтные веса 0.5/0.5 — взвешенное среднее нормированных критериев."""
     vis = {0: 10.0, 1: 20.0}
     move = {0: 5.0, 1: 15.0}
     result = normalize_scores(vis, move)
@@ -40,9 +42,9 @@ def test_normalize_scores_basic():
     assert len(result) == 2
     assert 0 in result and 1 in result
     # vis=10 → 0, vis=20 → 100; move=5 → 0, move=15 → 100
-    # total: кадр 0 = 0, кадр 1 = 200
+    # total при 0.5/0.5: кадр 0 = 0, кадр 1 = 0.5*100 + 0.5*100 = 100
     assert result[0] == 0.0
-    assert result[1] == 200.0
+    assert result[1] == 100.0
 
 
 def test_normalize_scores_single_frame():
@@ -62,6 +64,51 @@ def test_normalize_scores_all_equal():
     result = normalize_scores(vis, move)
 
     assert all(v == 0.0 for v in result.values())
+
+
+def test_normalize_scores_weighted():
+    """Асимметричные веса смещают total к более тяжёлому критерию."""
+    vis = {0: 0.0, 1: 5.0, 2: 10.0}  # норм: 0, 50, 100
+    move = {0: 0.0, 1: 10.0, 2: 10.0}  # норм: 0, 100, 100
+
+    # кадр 1: vis_norm=50, move_norm=100
+    assert normalize_scores(vis, move, 0.5, 0.5)[1] == 75.0
+    assert normalize_scores(vis, move, 1.0, 0.0)[1] == 50.0  # только visibility
+    assert normalize_scores(vis, move, 0.0, 1.0)[1] == 100.0  # только movement
+    assert normalize_scores(vis, move, 0.8, 0.2)[1] == pytest.approx(60.0)
+
+
+def test_normalize_scores_ratio_equivalence():
+    """Важно только соотношение весов: 0.7/0.3 == 7/3 == 70/30."""
+    vis = {0: 1.0, 1: 5.0, 2: 3.0}
+    move = {0: 2.0, 1: 1.0, 2: 8.0}
+
+    a = normalize_scores(vis, move, 0.7, 0.3)
+    b = normalize_scores(vis, move, 7.0, 3.0)
+    c = normalize_scores(vis, move, 70.0, 30.0)
+    for idx in vis:
+        assert a[idx] == pytest.approx(b[idx])
+        assert a[idx] == pytest.approx(c[idx])
+
+
+def test_validate_weights():
+    """Доли должны быть неотрицательны и в сумме положительны."""
+    validate_weights(0.5, 0.5)  # ок — не бросает
+    validate_weights(1.0, 0.0)  # ок — один критерий выключен
+    with pytest.raises(ValueError):
+        validate_weights(-0.1, 0.5)
+    with pytest.raises(ValueError):
+        validate_weights(0.0, 0.0)
+
+
+def test_score_frame_returns_triple():
+    """Контракт score_frame — ровно 3 значения (vis, move, landmarks).
+
+    Пустой results не заходит в цикл, поэтому torch/YOLO не нужен. Тест фиксирует
+    арность, на которую завязана распаковка в process_video.
+    """
+    result = score_frame([], None, 100, 100, {}, Config())
+    assert result == (0.0, 0.0, {})
 
 
 # ---- selected_indices ----

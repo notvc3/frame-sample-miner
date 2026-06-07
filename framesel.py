@@ -55,6 +55,8 @@ class Config:
     target_fps: float = 1.0
     min_interval_sec: float = 0.5
     visibility_threshold: float = 0.5
+    vis_weight: float = 0.5
+    move_weight: float = 0.5
     process_every_n: int = 1
     inference_size: tuple[int, int] = (1280, 720)
     orb_features: int = 300
@@ -70,11 +72,13 @@ def load_config(path: str = "config.yaml") -> Config:
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     d = Config()  # дефолты — единый источник истины
-    return Config(
+    cfg = Config(
         model_path=str(raw.get("model_path", d.model_path)),
         target_fps=float(raw.get("target_fps", d.target_fps)),
         min_interval_sec=float(raw.get("min_interval_sec", d.min_interval_sec)),
         visibility_threshold=float(raw.get("visibility_threshold", d.visibility_threshold)),
+        vis_weight=float(raw.get("vis_weight", d.vis_weight)),
+        move_weight=float(raw.get("move_weight", d.move_weight)),
         process_every_n=int(raw.get("process_every_n", d.process_every_n)),
         inference_size=tuple(raw.get("inference_size", d.inference_size)),
         orb_features=int(raw.get("orb_features", d.orb_features)),
@@ -82,6 +86,23 @@ def load_config(path: str = "config.yaml") -> Config:
         min_matches=int(raw.get("min_matches", d.min_matches)),
         seed=int(raw.get("seed", d.seed)),
     )
+    validate_weights(cfg.vis_weight, cfg.move_weight)
+    return cfg
+
+
+def validate_weights(vis_weight: float, move_weight: float) -> None:
+    """Проверяет доли критериев: неотрицательные и в сумме положительные.
+
+    Внутри normalize_scores веса делятся на свою сумму, поэтому нулевая сумма
+    дала бы деление на ноль, а отрицательные доли не имеют смысла.
+    """
+    if vis_weight < 0 or move_weight < 0:
+        raise ValueError(
+            f"Доли весов не могут быть отрицательными: "
+            f"vis_weight={vis_weight}, move_weight={move_weight}"
+        )
+    if vis_weight + move_weight <= 0:
+        raise ValueError("Сумма долей vis_weight + move_weight должна быть > 0")
 
 
 def set_seed(seed: int) -> None:
@@ -210,8 +231,21 @@ def score_frame(
 def normalize_scores(
     vis_scores: dict[int, float],
     move_scores: dict[int, float],
+    vis_weight: float = 0.5,
+    move_weight: float = 0.5,
 ) -> dict[int, float]:
-    """Нормализует vis и move scores в диапазон [0, 100] и возвращает total = vis + move."""
+    """Нормализует vis и move scores в [0, 100] и возвращает их взвешенную сумму.
+
+    vis_weight/move_weight — доли критериев. Делятся на свою сумму, поэтому важно
+    только соотношение: 0.7/0.3, 7/3 и 2/1 дадут одинаковый результат. При равных
+    весах (дефолт 0.5/0.5) это среднее — оба критерия влияют поровну, как раньше.
+    Абсолютный масштаб total на отбор не влияет: порог select_frames берётся из
+    самих данных, а не задан числом.
+    """
+    w_total = vis_weight + move_weight
+    vis_w = vis_weight / w_total
+    move_w = move_weight / w_total
+
     vis_min, vis_max = min(vis_scores.values()), max(vis_scores.values())
     vis_range = vis_max - vis_min or 1
 
@@ -222,7 +256,7 @@ def normalize_scores(
     for idx in vis_scores:
         vis_norm = (vis_scores[idx] - vis_min) / vis_range * 100
         move_norm = (move_scores[idx] - move_min) / move_range * 100
-        total_scores[idx] = vis_norm + move_norm
+        total_scores[idx] = vis_w * vis_norm + move_w * move_norm
 
     return total_scores
 
@@ -462,7 +496,7 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             H_to_prev, prev_kp, prev_des = compute_homography(
                 frame_small, results, orb, bf, prev_kp, prev_des, cfg
             )
-            vis_score, move_score, _, new_landmarks = score_frame(
+            vis_score, move_score, new_landmarks = score_frame(
                 results, H_to_prev, sw, sh, prev_landmarks, cfg
             )
             prev_landmarks.update(new_landmarks)
@@ -472,7 +506,7 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             frames_scored += 1
             frame_count += 1
 
-        total_scores = normalize_scores(vis_scores, move_scores)
+        total_scores = normalize_scores(vis_scores, move_scores, cfg.vis_weight, cfg.move_weight)
         if not total_scores:
             raise VideoProcessingError(
                 "Не удалось обработать ни одного кадра (YOLO не нашёл людей?)"
@@ -536,6 +570,18 @@ def build_arg_parser(cfg: Config) -> argparse.ArgumentParser:
         help=f"обрабатывать каждый N-й кадр (default: {cfg.process_every_n})",
     )
     parser.add_argument(
+        "--vis-weight",
+        type=float,
+        default=cfg.vis_weight,
+        help=f"доля visibility-критерия в score (default: {cfg.vis_weight})",
+    )
+    parser.add_argument(
+        "--move-weight",
+        type=float,
+        default=cfg.move_weight,
+        help=f"доля movement-критерия в score (default: {cfg.move_weight})",
+    )
+    parser.add_argument(
         "--orb-features",
         type=int,
         default=cfg.orb_features,
@@ -554,15 +600,22 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     cfg = load_config()
-    args = build_arg_parser(cfg).parse_args()
+    parser = build_arg_parser(cfg)
+    args = parser.parse_args()
 
     cfg.model_path = args.model
     cfg.target_fps = args.target_fps
     cfg.min_interval_sec = args.min_interval
+    cfg.vis_weight = args.vis_weight
+    cfg.move_weight = args.move_weight
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
     cfg.seed = args.seed
 
+    try:
+        validate_weights(cfg.vis_weight, cfg.move_weight)
+    except ValueError as exc:
+        parser.error(str(exc))  # чистый вывод usage + сообщение, exit(2)
     set_seed(cfg.seed)
 
     from ultralytics import YOLO
