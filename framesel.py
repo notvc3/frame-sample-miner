@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -91,11 +92,17 @@ def load_config(path: str = "config.yaml") -> Config:
 
 
 def validate_weights(vis_weight: float, move_weight: float) -> None:
-    """Проверяет доли критериев: неотрицательные и в сумме положительные.
+    """Проверяет доли критериев: конечные, неотрицательные, в сумме положительные.
 
     Внутри normalize_scores веса делятся на свою сумму, поэтому нулевая сумма
-    дала бы деление на ноль, а отрицательные доли не имеют смысла.
+    дала бы деление на ноль, NaN/inf — мусорные total_scores (порог станет
+    бессмысленным без явной ошибки), а отрицательные доли не имеют смысла.
     """
+    if not (math.isfinite(vis_weight) and math.isfinite(move_weight)):
+        raise ValueError(
+            f"Доли весов должны быть конечными числами: "
+            f"vis_weight={vis_weight}, move_weight={move_weight}"
+        )
     if vis_weight < 0 or move_weight < 0:
         raise ValueError(
             f"Доли весов не могут быть отрицательными: "
@@ -188,7 +195,12 @@ def score_frame(
     prev_landmarks: dict[int, np.ndarray],
     cfg: Config,
 ) -> tuple[float, float, dict[int, np.ndarray]]:
-    """Вычисляет vis_score и move_score для одного кадра."""
+    """Считает (vis_score, move_score, new_landmarks) для одного кадра.
+
+    new_landmarks — обновлённые нормированные позы по track-id (для сравнения
+    со следующим кадром). Возвращает ровно три значения — на эту арность
+    завязаны распаковка в process_video и тест test_score_frame_returns_triple.
+    """
     vis_score = 0.0
     move_score = 0.0
     new_landmarks: dict[int, np.ndarray] = {}

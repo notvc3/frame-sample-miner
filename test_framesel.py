@@ -92,13 +92,17 @@ def test_normalize_scores_ratio_equivalence():
 
 
 def test_validate_weights():
-    """Доли должны быть неотрицательны и в сумме положительны."""
+    """Доли должны быть конечны, неотрицательны и в сумме положительны."""
     validate_weights(0.5, 0.5)  # ок — не бросает
     validate_weights(1.0, 0.0)  # ок — один критерий выключен
     with pytest.raises(ValueError):
         validate_weights(-0.1, 0.5)
     with pytest.raises(ValueError):
         validate_weights(0.0, 0.0)
+    with pytest.raises(ValueError):
+        validate_weights(float("nan"), 0.5)
+    with pytest.raises(ValueError):
+        validate_weights(float("inf"), 0.5)
 
 
 def test_score_frame_returns_triple():
