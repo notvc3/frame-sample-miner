@@ -13,11 +13,16 @@
     наборе), дополненный нулями, чтобы алфавитная сортировка = порядок по убыванию
     интересности.
 
-Ограничения режима (приняты осознанно — нужны для честного глобального ранга):
-  * move_algo форсится в "pose" (orb-движение в пикселях кадра несопоставимо между
-    видео; bbox-нормированная поза — сопоставима);
-  * select_mode форсится в "threshold" (глобальный ранг строится по score, а
-    diversity сопоставимого скаляра интересности не даёт).
+Своя move-метрика (score_frame_move) — сопоставимая между видео для глобального ранга:
+  * move = изменение формы позы (bbox-нормировка) + перемещение по сцене (сдвиг
+    центроида, нормированный на размер bbox → единицы тела, инвариант к дистанции);
+  * движение камеры компенсируется гомографией по фону, которая считается ТОЛЬКО
+    когда камера реально движется (Lucas–Kanade по фону, без ORB на каждом кадре);
+  * этим move учитывает и «человек двигается по сцене», и «машет руками на месте»,
+    оставаясь сопоставимым между видео (в отличие от orb-движения в долях кадра).
+
+Ограничение режима: select_mode по сути threshold (глобальный ранг строится по
+score; diversity сопоставимого скаляра интересности не даёт).
 
 Два этапа:
   1) скоринг по каждому видео (параллельно, своя модель в процессе) → СЫРЫЕ vis/move
@@ -42,14 +47,18 @@ import multiprocessing as mp
 import os
 
 import cv2
+import numpy as np
 import yaml
 
 from framesel import (
     Config,
+    _vis_contrib,  # приватный кирпич occlusion-штрафа одного человека
+    aggregate_crowd,
+    associate_by_iou,
+    bbox_normalize,
     load_config,
     normalize_scores,
     resolve_model_path,
-    score_frame_pose,
     select_threshold,
     selected_indices,
     set_seed,
@@ -68,6 +77,15 @@ DEFAULT_CAP = 4.0  # потолок множителя (и пол 1/cap) — з�
 # Консервативная оценка для --workers auto на GPU (как в batch.py).
 PER_WORKER_VRAM_GB = 1.5
 VRAM_HEADROOM = 0.8
+
+# Параметры move-метрики (форма позы + перемещение по сцене) и детекции движения камеры.
+FLOW_MAX_POINTS = 200  # точек фона для оптического потока (детекция движения камеры)
+FLOW_QUALITY = 0.01  # порог качества углов goodFeaturesToTrack
+FLOW_MIN_DISTANCE = 8  # мин. расстояние между точками потока, px
+CAMERA_STATIC_PX = 1.5  # медианный сдвиг фона ниже порога → камера статична (гомография не нужна)
+MOVE_SHAPE_WEIGHT = 1.0  # вклад изменения формы позы (взмахи, наклоны на месте)
+MOVE_TRANSLATE_WEIGHT = 1.0  # вклад перемещения по сцене (в единицах размера тела)
+MOVE_SCALE = 1000.0  # общий масштаб move (перед глобальной нормировкой не влияет на ранг)
 
 
 # --------------------------------------------------------------------------- #
@@ -211,6 +229,120 @@ def clean_name(name: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# move-метрика: форма позы + перемещение по сцене (с компенсацией камеры)
+# --------------------------------------------------------------------------- #
+def _box_center(box: np.ndarray) -> np.ndarray:
+    """Центр bbox xyxy."""
+    return np.array([(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0], dtype=np.float32)
+
+
+def _box_diag(box: np.ndarray) -> float:
+    """Диагональ bbox xyxy — характерный размер тела для нормировки перемещения."""
+    w = float(box[2] - box[0])
+    h = float(box[3] - box[1])
+    return (w * w + h * h) ** 0.5 or 1.0
+
+
+def _estimate_camera_homography(
+    prev_gray: np.ndarray, curr_gray: np.ndarray, prev_boxes: list[np.ndarray], cfg: Config
+) -> np.ndarray | None:
+    """Гомография движения камеры prev→curr по фону, ТОЛЬКО если камера сдвинулась.
+
+    Берёт точки фона (вне bbox людей), гонит по ним разреженный оптический поток
+    (Lucas–Kanade) — это дёшево, ORB не нужен. Если медианный сдвиг фона ниже
+    CAMERA_STATIC_PX, считаем камеру статичной и возвращаем None (компенсация не
+    нужна). Иначе оцениваем гомографию по отслеженным точкам. Так полная гомография
+    считается лишь на кадрах, где камера реально движется.
+    """
+    mask = np.full(prev_gray.shape, 255, dtype=np.uint8)
+    for box in prev_boxes:
+        x1, y1, x2, y2 = (int(v) for v in box)
+        mask[max(0, y1) : y2, max(0, x1) : x2] = 0
+    pts = cv2.goodFeaturesToTrack(
+        prev_gray,
+        maxCorners=FLOW_MAX_POINTS,
+        qualityLevel=FLOW_QUALITY,
+        minDistance=FLOW_MIN_DISTANCE,
+        mask=mask,
+    )
+    if pts is None or len(pts) < cfg.min_matches:
+        return None  # фона мало для оценки → считаем статичной
+    nxt, status, _err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts, None)
+    if nxt is None:
+        return None
+    ok = status.ravel() == 1
+    good_prev = pts[ok].reshape(-1, 2)
+    good_nxt = nxt[ok].reshape(-1, 2)
+    if len(good_prev) < cfg.min_matches:
+        return None
+    median_shift = float(np.median(np.linalg.norm(good_nxt - good_prev, axis=1)))
+    if median_shift < CAMERA_STATIC_PX:
+        return None  # камера статична — компенсация не нужна
+    H, _ = cv2.findHomography(good_prev, good_nxt, cv2.RANSAC, cfg.ransac_threshold)
+    return H
+
+
+def score_frame_move(
+    results: list,
+    prev_gray: np.ndarray | None,
+    prev_boxes: list[np.ndarray],
+    prev_poses: list[np.ndarray],
+    prev_centroids: list[np.ndarray],
+    curr_gray: np.ndarray,
+    cfg: Config,
+) -> tuple[float, float, list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    """vis (occlusion) + move = изменение формы позы + перемещение по сцене.
+
+    Перемещение центроида нормируется на размер bbox (единицы тела) — сопоставимо
+    между видео. Движение камеры компенсируется гомографией по фону, которая
+    считается ТОЛЬКО когда камера реально движется. Люди сопоставляются по IoU
+    (без трекера). Возвращает (vis, move, curr_boxes, curr_poses, curr_centroids) —
+    *_curr идут в prev_* для следующего кадра.
+    """
+    vis_contribs: list[float] = []
+    curr_boxes: list[np.ndarray] = []
+    curr_poses: list[np.ndarray] = []
+    curr_centroids: list[np.ndarray] = []
+
+    for r in results:
+        if r.keypoints is None or r.boxes is None:
+            continue
+        kpts = r.keypoints.xy.cpu().numpy()
+        boxes = r.boxes.xyxy.cpu().numpy()
+        confs = r.keypoints.conf.cpu().numpy() if r.keypoints.conf is not None else None
+        for i in range(kpts.shape[0]):
+            box = boxes[i]
+            curr_boxes.append(box)
+            curr_poses.append(bbox_normalize(kpts[i], box))
+            curr_centroids.append(_box_center(box))
+            if confs is not None:
+                vis_person = _vis_contrib(confs[i], cfg.visibility_threshold)
+                if vis_person > 0:
+                    vis_contribs.append(vis_person)
+
+    move_contribs: list[float] = []
+    if prev_boxes and prev_gray is not None:
+        cam_h = _estimate_camera_homography(prev_gray, curr_gray, prev_boxes, cfg)
+        matching = associate_by_iou(prev_boxes, curr_boxes, cfg.iou_threshold)
+        for ci, pi in matching.items():
+            # форма: изменение bbox-нормированной позы (взмахи/наклоны на месте)
+            shape = float(np.mean(np.linalg.norm(curr_poses[ci] - prev_poses[pi], axis=1)))
+            # перемещение: сдвиг центроида, компенсированный движением камеры, в долях тела
+            prev_c = prev_centroids[pi]
+            if cam_h is not None:
+                prev_c = cv2.perspectiveTransform(prev_c.reshape(1, 1, 2), cam_h).reshape(2)
+            disp = float(np.linalg.norm(curr_centroids[ci] - prev_c))
+            translate = disp / _box_diag(curr_boxes[ci])
+            move_contribs.append(
+                (MOVE_SHAPE_WEIGHT * shape + MOVE_TRANSLATE_WEIGHT * translate) * MOVE_SCALE
+            )
+
+    vis = aggregate_crowd(vis_contribs, cfg.crowd_alpha)
+    move = aggregate_crowd(move_contribs, cfg.crowd_alpha)
+    return vis, move, curr_boxes, curr_poses, curr_centroids
+
+
+# --------------------------------------------------------------------------- #
 # Этап 1: скоринг видео (в дочернем процессе)
 # --------------------------------------------------------------------------- #
 def _score_video_pose(name: str, path: str, model, cfg: Config, fps_scale: float) -> dict:
@@ -237,6 +369,8 @@ def _score_video_pose(name: str, path: str, model, cfg: Config, fps_scale: float
         move_scores: dict[int, float] = {}
         prev_boxes: list = []
         prev_poses: list = []
+        prev_centroids: list = []
+        prev_gray: np.ndarray | None = None
         frame_count = 0
         while cap.isOpened():
             ret, frame = cap.read()
@@ -251,9 +385,11 @@ def _score_video_pose(name: str, path: str, model, cfg: Config, fps_scale: float
             results = model.predict(
                 frame, imgsz=(cfg.inference_size[1], cfg.inference_size[0]), verbose=False
             )
-            vis, move, prev_boxes, prev_poses = score_frame_pose(
-                results, prev_boxes, prev_poses, cfg
+            curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)  # для детекции движения камеры
+            vis, move, prev_boxes, prev_poses, prev_centroids = score_frame_move(
+                results, prev_gray, prev_boxes, prev_poses, prev_centroids, curr_gray, cfg
             )
+            prev_gray = curr_gray
             vis_scores[frame_count] = vis
             move_scores[frame_count] = move
             frame_count += 1

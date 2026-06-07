@@ -1,19 +1,65 @@
-"""Тесты global_export: парсинг групп, поиск файлов, множители, глобальный ранг.
+"""Тесты global_export: парсинг групп, поиск файлов, множители, глобальный ранг,
+move-метрика (форма позы + перемещение, детекция движения камеры).
 
-Все тесты без torch/видео — проверяют чистую логику (скоринг видео требует модели и
-покрывается отдельно при реальном прогоне).
+Все тесты без torch/видео — проверяют чистую логику (полный скоринг видео требует
+модели и покрывается smoke-прогоном).
 """
 
+import numpy as np
 import pytest
 
+from framesel import Config
 from global_export import (
     PRIORITY_WIDTH,
+    _box_center,
+    _box_diag,
+    _estimate_camera_homography,
     clean_name,
     compute_group_multipliers,
     global_rank,
     parse_groups_file,
     resolve_video_paths,
+    score_frame_move,
 )
+
+
+# --------------------------------------------------------------------------- #
+# Лёгкие fake-results (имитируют ultralytics Results без YOLO)
+# --------------------------------------------------------------------------- #
+class _FakeTensor:
+    def __init__(self, arr):
+        self._a = np.asarray(arr, dtype=np.float32)
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self._a
+
+
+class _FakeKpts:
+    def __init__(self, xy, conf):
+        self.xy = _FakeTensor(xy)
+        self.conf = _FakeTensor(conf)
+
+
+class _FakeBoxes:
+    def __init__(self, xyxy):
+        self.xyxy = _FakeTensor(xyxy)
+
+
+class _FakeResult:
+    """Один человек: poses (N,2), conf (N,), bbox (4,)."""
+
+    def __init__(self, pose, conf, box):
+        self.keypoints = _FakeKpts([pose], [conf])
+        self.boxes = _FakeBoxes([box])
+
+
+def _gray_textured(seed=0):
+    """Текстурированный серый кадр, чтобы goodFeaturesToTrack нашёл углы."""
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, size=(240, 320), dtype=np.uint8)
 
 
 # --------------------------------------------------------------------------- #
@@ -210,3 +256,67 @@ def test_priority_zero_padding_sorts_correctly():
     # имена с zero-pad priority должны сортироваться по возрастанию приоритета
     names = [f"{pr:0{PRIORITY_WIDTH}d}_vid_frame000001.jpg" for pr in (0, 2, 10, 100)]
     assert names == sorted(names)
+
+
+# --------------------------------------------------------------------------- #
+# move-метрика: геометрия, детекция движения камеры, форма+перемещение
+# --------------------------------------------------------------------------- #
+def test_box_center_and_diag():
+    box = np.array([0.0, 0.0, 100.0, 200.0])
+    assert _box_center(box).tolist() == [50.0, 100.0]
+    assert _box_diag(box) == pytest.approx((100**2 + 200**2) ** 0.5)
+
+
+def test_camera_static_returns_none():
+    # одинаковые кадры → нулевой оптический поток → камера статична → None
+    gray = _gray_textured(seed=1)
+    assert _estimate_camera_homography(gray, gray.copy(), [], Config()) is None
+
+
+def test_camera_moving_returns_homography():
+    # сдвиг кадра на 12 px по x → поток выше порога → гомография не None
+    gray = _gray_textured(seed=2)
+    shifted = np.roll(gray, 12, axis=1)
+    H = _estimate_camera_homography(gray, shifted, [], Config())
+    assert H is not None
+    assert H.shape == (3, 3)
+
+
+def test_score_frame_move_empty_results():
+    vis, move, boxes, poses, cents = score_frame_move(
+        [], None, [], [], [], _gray_textured(), Config()
+    )
+    assert vis == 0.0 and move == 0.0 and boxes == []
+
+
+def test_score_frame_move_translation_detected():
+    # человек с НЕизменной позой смещается вправо на 50px при статичной камере →
+    # move отражает перемещение (translate > 0), форма ≈ 0
+    pose = [[10.0, 10.0], [20.0, 40.0], [30.0, 60.0]]
+    conf = [0.9, 0.9, 0.9]
+    gray = _gray_textured(seed=3)
+    cfg = Config()
+    # кадр 1: bbox [0,0,100,200]
+    r1 = [_FakeResult(pose, conf, [0.0, 0.0, 100.0, 200.0])]
+    _, _, pb, pp, pc = score_frame_move([], None, [], [], [], gray, cfg)  # init prev пуст
+    v1, m1, pb, pp, pc = score_frame_move(r1, None, [], [], [], gray, cfg)
+    assert m1 == 0.0  # первый кадр — пары нет
+    # кадр 2: тот же человек (та же поза), bbox сдвинут на +50 по x, камера статична
+    pose2 = [[60.0, 10.0], [70.0, 40.0], [80.0, 60.0]]  # +50 по x (форма та же)
+    r2 = [_FakeResult(pose2, conf, [50.0, 0.0, 150.0, 200.0])]
+    v2, m2, *_ = score_frame_move(r2, gray, pb, pp, pc, gray.copy(), cfg)
+    assert m2 > 0.0  # перемещение поймано
+
+
+def test_score_frame_move_shape_detected():
+    # человек на месте (тот же bbox), но поза изменилась → move отражает форму
+    gray = _gray_textured(seed=4)
+    cfg = Config()
+    box = [0.0, 0.0, 100.0, 200.0]
+    conf = [0.9, 0.9, 0.9]
+    r1 = [_FakeResult([[10.0, 10.0], [20.0, 40.0], [30.0, 60.0]], conf, box)]
+    _, _, pb, pp, pc = score_frame_move(r1, None, [], [], [], gray, cfg)
+    # та же позиция/bbox, но точки разъехались (другая поза)
+    r2 = [_FakeResult([[10.0, 10.0], [80.0, 120.0], [30.0, 60.0]], conf, box)]
+    _, m2, *_ = score_frame_move(r2, gray, pb, pp, pc, gray.copy(), cfg)
+    assert m2 > 0.0  # изменение формы поймано

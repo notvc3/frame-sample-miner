@@ -10,4 +10,4 @@ select = ["E", "F", "I", "W", "UP", "B"]
 
 [tool.pytest.ini_options]
 # Явный список (а не ".") — чтобы pytest не сканировал тесты внутри venv/.
-testpaths = ["test_framesel.py", "test_batch.py"]
+testpaths = ["test_framesel.py", "test_batch.py", "test_global_export.py"]
