@@ -441,10 +441,14 @@ def write_run_manifest(
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
 
-def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
+def process_video(
+    video_path: str, model: YOLO, cfg: Config, timings: dict[str, float] | None = None
+) -> None:
     """Обрабатывает одно видео: читает кадры, считает scores, отбирает и сохраняет.
 
     Бросает VideoProcessingError при проблемах с входными данными (вместо sys.exit).
+    Если передан timings, в него суммируются секунды по стадиям (decode / infer /
+    homography / score) — для profile.py; на остальные вызовы не влияет.
     """
     if not os.path.exists(video_path):
         raise VideoProcessingError(f"Файл не найден: {video_path}")
@@ -491,34 +495,51 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
 
         frame_count = 0  # все прочитанные кадры (включая пропущенные)
         frames_scored = 0  # только реально обработанные (заскоренные) кадры
+        t_decode = t_infer = t_homo = t_score = 0.0  # суммы по стадиям (для profile.py)
+        perf = time.perf_counter
         while cap.isOpened():
+            _t = perf()
             ret, frame = cap.read()
             if not ret:
                 break
             if frame_count % cfg.process_every_n != 0:
                 frame_count += 1
                 continue
+            frame_small = cv2.resize(frame, cfg.inference_size)
+            t_decode += perf() - _t
 
             if frame_count % 10 == 0:
                 logger.info("Обработка кадра %d / %d", frame_count, total_frames)
 
-            frame_small = cv2.resize(frame, cfg.inference_size)
+            _t = perf()
             results = model.track(frame_small, persist=True, verbose=False)
+            t_infer += perf() - _t
 
+            _t = perf()
             H_to_prev, prev_kp, prev_des = compute_homography(
                 frame_small, results, orb, bf, prev_kp, prev_des, cfg
             )
+            t_homo += perf() - _t
+
+            _t = perf()
             vis_score, move_score, new_landmarks = score_frame(
                 results, H_to_prev, sw, sh, prev_landmarks, cfg
             )
-            prev_landmarks.update(new_landmarks)
+            t_score += perf() - _t
 
+            prev_landmarks.update(new_landmarks)
             vis_scores[frame_count] = vis_score
             move_scores[frame_count] = move_score
             frames_scored += 1
             frame_count += 1
             if cfg.max_frames and frames_scored >= cfg.max_frames:
                 break
+
+        if timings is not None:
+            timings["decode"] = timings.get("decode", 0.0) + t_decode
+            timings["infer"] = timings.get("infer", 0.0) + t_infer
+            timings["homography"] = timings.get("homography", 0.0) + t_homo
+            timings["score"] = timings.get("score", 0.0) + t_score
 
         total_scores = normalize_scores(vis_scores, move_scores, cfg.vis_weight, cfg.move_weight)
         if not total_scores:
