@@ -9,6 +9,7 @@
 поэтому проверяется чистая логика отбора, конфиг и хеширование.
 """
 
+import argparse
 import hashlib
 
 import cv2
@@ -18,6 +19,8 @@ import pytest
 from framesel import (
     Config,
     VideoProcessingError,
+    add_settings_args,
+    apply_settings_args,
     compute_homography,
     file_sha256,
     load_config,
@@ -113,6 +116,32 @@ def test_score_frame_returns_triple():
     """
     result = score_frame([], None, 100, 100, {}, Config())
     assert result == (0.0, 0.0, {})
+
+
+# ---- общий CLI (framesel + batch) ----
+
+
+def test_settings_args_roundtrip():
+    """Флаги переопределяют cfg; без флага берётся дефолт из cfg."""
+    cfg = Config(vis_weight=0.5, move_weight=0.5, target_fps=1.0)
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+
+    args = parser.parse_args(["--vis-weight", "0.8", "--move-weight", "0.2"])
+    apply_settings_args(cfg, args)
+    assert cfg.vis_weight == 0.8
+    assert cfg.move_weight == 0.2
+    assert cfg.target_fps == 1.0  # без флага — дефолт из cfg
+
+
+def test_apply_settings_args_validates_weights():
+    """apply_settings_args — единая точка валидации весов для обоих входов."""
+    cfg = Config()
+    parser = argparse.ArgumentParser()
+    add_settings_args(parser, cfg)
+    args = parser.parse_args(["--vis-weight", "0", "--move-weight", "0"])
+    with pytest.raises(ValueError):
+        apply_settings_args(cfg, args)
 
 
 # ---- selected_indices ----

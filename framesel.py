@@ -73,7 +73,7 @@ def load_config(path: str = "config.yaml") -> Config:
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     d = Config()  # дефолты — единый источник истины
-    cfg = Config(
+    return Config(
         model_path=str(raw.get("model_path", d.model_path)),
         target_fps=float(raw.get("target_fps", d.target_fps)),
         min_interval_sec=float(raw.get("min_interval_sec", d.min_interval_sec)),
@@ -87,8 +87,6 @@ def load_config(path: str = "config.yaml") -> Config:
         min_matches=int(raw.get("min_matches", d.min_matches)),
         seed=int(raw.get("seed", d.seed)),
     )
-    validate_weights(cfg.vis_weight, cfg.move_weight)
-    return cfg
 
 
 def validate_weights(vis_weight: float, move_weight: float) -> None:
@@ -552,12 +550,12 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
     logger.info("Отобрано кадров: %d / %d обработано", len(saved_indices), frames_scored)
 
 
-def build_arg_parser(cfg: Config) -> argparse.ArgumentParser:
-    """CLI-парсер. Дефолты берутся из cfg (config.yaml), флаги их переопределяют."""
-    parser = argparse.ArgumentParser(
-        description="Отбор ключевых кадров из видео с компенсацией движения камеры"
-    )
-    parser.add_argument("video", help="путь к видеофайлу")
+def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
+    """Добавляет флаги, переопределяющие настройки cfg. Общие для framesel и batch.
+
+    Дефолты берутся из cfg (config.yaml), флаги их переопределяют. Позиционные
+    аргументы (один video / маска видео) каждый скрипт добавляет сам.
+    """
     parser.add_argument(
         "--model",
         default=cfg.model_path,
@@ -605,16 +603,14 @@ def build_arg_parser(cfg: Config) -> argparse.ArgumentParser:
         default=cfg.seed,
         help=f"seed для воспроизводимости (default: {cfg.seed})",
     )
-    return parser
 
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
+    """Переносит значения флагов из args в cfg и валидирует. Общая для framesel и batch.
 
-    cfg = load_config()
-    parser = build_arg_parser(cfg)
-    args = parser.parse_args()
-
+    Валидация весов здесь (после применения CLI) — единая точка для обоих входов:
+    и framesel, и batch вызывают эту функцию, поэтому в load_config её больше нет.
+    """
     cfg.model_path = args.model
     cfg.target_fps = args.target_fps
     cfg.min_interval_sec = args.min_interval
@@ -623,9 +619,22 @@ if __name__ == "__main__":
     cfg.process_every_n = args.process_every
     cfg.orb_features = args.orb_features
     cfg.seed = args.seed
+    validate_weights(cfg.vis_weight, cfg.move_weight)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    cfg = load_config()
+    parser = argparse.ArgumentParser(
+        description="Отбор ключевых кадров из видео с компенсацией движения камеры"
+    )
+    parser.add_argument("video", help="путь к видеофайлу")
+    add_settings_args(parser, cfg)
+    args = parser.parse_args()
 
     try:
-        validate_weights(cfg.vis_weight, cfg.move_weight)
+        apply_settings_args(cfg, args)
     except ValueError as exc:
         parser.error(str(exc))  # чистый вывод usage + сообщение, exit(2)
     set_seed(cfg.seed)

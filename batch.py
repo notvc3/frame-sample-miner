@@ -1,14 +1,22 @@
-"""Пакетная обработка всех видео из vids/.
+"""Пакетная обработка видео по маске (по умолчанию vids/*.mp4).
 
 Модель грузится один раз и переиспользуется в памяти для всех видео; ошибка
-на одном видео не останавливает батч.
+на одном видео не останавливает батч. Настройки задаются теми же CLI-флагами,
+что и у framesel.py (общий парсер), плюс --videos для маски файлов.
 """
 
+import argparse
 import glob
 import logging
 import time
 
-from framesel import load_config, process_video, set_seed
+from framesel import (
+    add_settings_args,
+    apply_settings_args,
+    load_config,
+    process_video,
+    set_seed,
+)
 
 logger = logging.getLogger("batch")
 
@@ -17,9 +25,22 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     cfg = load_config()
+    parser = argparse.ArgumentParser(description="Пакетная обработка видео по маске")
+    parser.add_argument(
+        "--videos",
+        default="vids/*.mp4",
+        help="glob-маска видеофайлов (default: vids/*.mp4)",
+    )
+    add_settings_args(parser, cfg)
+    args = parser.parse_args()
+
+    try:
+        apply_settings_args(cfg, args)
+    except ValueError as exc:
+        parser.error(str(exc))  # чистый вывод usage + сообщение, exit(2)
     set_seed(cfg.seed)
 
-    videos = sorted(glob.glob("vids/*.mp4"))
+    videos = sorted(glob.glob(args.videos))
     logger.info("Найдено видео: %d", len(videos))
     if not videos:
         return
