@@ -77,7 +77,7 @@ class Config:
     process_every_n: int = 1
     max_frames: int = 0  # 0 = без лимита; задаётся только бенчем (bench.py), не из CLI/конфига
     save_outputs: bool = True  # бенч ставит False — мерить вычисление без записи кадров/JSON
-    inference_size: tuple[int, int] = (1280, 720)
+    inference_size: tuple[int, int] = (1280, 736)  # реальный imgsz YOLO (ширина, высота; кратно 32)
     orb_features: int = 300
     ransac_threshold: float = 5.0
     min_matches: int = 10
@@ -290,7 +290,7 @@ def _library_versions() -> dict[str, str]:
 
 
 def compute_homography(
-    frame_small: np.ndarray,
+    frame: np.ndarray,
     results: list[Results],
     orb: cv2.ORB,
     bf: cv2.BFMatcher,
@@ -299,14 +299,14 @@ def compute_homography(
     cfg: Config,
 ) -> tuple[np.ndarray | None, tuple, np.ndarray | None]:
     """Вычисляет гомографию текущего кадра → предыдущий (компенсация движения камеры)."""
-    mask_roi = np.ones(frame_small.shape[:2], dtype=np.uint8) * 255
+    mask_roi = np.ones(frame.shape[:2], dtype=np.uint8) * 255
     for r in results:
         if r.boxes is not None and r.boxes.xyxy is not None:
             for box in r.boxes.xyxy.cpu().numpy():
                 x1, y1, x2, y2 = map(int, box)
                 cv2.rectangle(mask_roi, (x1, y1), (x2, y2), 0, -1)
 
-    kp_curr, des_curr = orb.detectAndCompute(frame_small, mask_roi)
+    kp_curr, des_curr = orb.detectAndCompute(frame, mask_roi)
 
     # H_to_prev отображает точки текущего кадра → предыдущий (forward-трансформ
     # для стабилизации поз). findHomography(dst→src) даёт именно это отображение.
@@ -915,7 +915,10 @@ def process_video(
         vis_scores: dict[int, float] = {}
         move_scores: dict[int, float] = {}
         frame_poses: dict[int, list[np.ndarray]] = {}  # позы по кадрам (для diversity-отбора)
-        sw, sh = cfg.inference_size
+        # inference_size задаёт РЕАЛЬНОЕ разрешение инференса через imgsz YOLO (h, w),
+        # без промежуточного cv2.resize — кадр подаётся как есть, YOLO сам делает
+        # letterbox, а keypoints возвращает в координатах оригинала.
+        imgsz = (cfg.inference_size[1], cfg.inference_size[0])
 
         frame_count = 0  # все прочитанные кадры (включая пропущенные)
         frames_scored = 0  # только реально обработанные (заскоренные) кадры
@@ -929,7 +932,6 @@ def process_video(
             if frame_count % cfg.process_every_n != 0:
                 frame_count += 1
                 continue
-            frame_small = cv2.resize(frame, cfg.inference_size)
             t_decode += perf() - _t
 
             if frame_count % 10 == 0:
@@ -938,13 +940,13 @@ def process_video(
             _t = perf()
             if use_tracker:
                 # track = детектор + поза + трекер: путь threshold+orb читает boxes.id.
-                results = model.track(frame_small, persist=True, verbose=False)
+                results = model.track(frame, imgsz=imgsz, persist=True, verbose=False)
             else:
                 # pose/diversity не используют id → predict без трекера: быстрее,
                 # детерминированнее, снимает требование «состояние трекера не делится
                 # между видео» (см. batch.py). ВНИМАНИЕ: t_infer тут без стадии трекинга,
                 # поэтому infer-время track- и predict-путей напрямую не сравнимо.
-                results = model.predict(frame_small, verbose=False)
+                results = model.predict(frame, imgsz=imgsz, verbose=False)
             t_infer += perf() - _t
 
             if diversity:
@@ -955,9 +957,11 @@ def process_video(
                 vis_scores[frame_count] = vis_score
                 frame_poses[frame_count] = curr_poses
             elif effective_move_algo == "orb":
+                # нормировка точек — по реальному размеру кадра (раньше — по inference_size)
+                sw, sh = frame.shape[1], frame.shape[0]
                 _t = perf()
                 H_to_prev, prev_kp, prev_des = compute_homography(
-                    frame_small, results, orb, bf, prev_kp, prev_des, cfg
+                    frame, results, orb, bf, prev_kp, prev_des, cfg
                 )
                 t_homo += perf() - _t
 
@@ -1106,11 +1110,13 @@ def process_frames_dir(frames_dir: str, model: YOLO, cfg: Config) -> None:
         if frame is None:
             logger.warning("Пропуск нечитаемой картинки: %s", path)
             continue
-        frame_small = cv2.resize(frame, cfg.inference_size)
         if idx % 10 == 0:
             logger.info("Обработка кадра %d / %d", idx, total_frames)
 
-        results = model.predict(frame_small, verbose=False)
+        # imgsz YOLO (h, w) — реальное разрешение инференса, без cv2.resize (см. process_video)
+        results = model.predict(
+            frame, imgsz=(cfg.inference_size[1], cfg.inference_size[0]), verbose=False
+        )
         if diversity:
             vis_score, _move, _boxes, curr_poses = score_frame_pose(results, [], [], cfg)
             vis_scores[idx] = vis_score

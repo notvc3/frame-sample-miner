@@ -62,8 +62,8 @@ FRAME_WIDTH = 6  # ширина zero-pad для номера кадра в им�
 
 DEFAULT_SEARCH_DIRS = [".", "vids"]
 DEFAULT_EXTS = ["mp4"]
-DEFAULT_STRENGTH = 0.5  # сила выравнивания: 0 — выкл, 1 — полное выравнивание по длине
-DEFAULT_CAP = 3.0  # потолок множителя (и пол 1/cap) — защита от очень коротких групп
+DEFAULT_STRENGTH = 0.4  # сила выравнивания: 0 — выкл, 1 — полное выравнивание по длине
+DEFAULT_CAP = 4.0  # потолок множителя (и пол 1/cap) — защита от очень коротких групп
 
 # Консервативная оценка для --workers auto на GPU (как в batch.py).
 PER_WORKER_VRAM_GB = 1.5
@@ -245,8 +245,12 @@ def _score_video_pose(name: str, path: str, model, cfg: Config, fps_scale: float
             if frame_count % cfg.process_every_n != 0:
                 frame_count += 1
                 continue
-            frame_small = cv2.resize(frame, cfg.inference_size)
-            results = model.predict(frame_small, verbose=False)
+            # inference_size задаёт РЕАЛЬНОЕ разрешение инференса через imgsz YOLO
+            # (h, w), без промежуточного cv2.resize: подаём оригинальный кадр, YOLO
+            # сам делает letterbox (как и в framesel.process_video).
+            results = model.predict(
+                frame, imgsz=(cfg.inference_size[1], cfg.inference_size[0]), verbose=False
+            )
             vis, move, prev_boxes, prev_poses = score_frame_pose(
                 results, prev_boxes, prev_poses, cfg
             )
