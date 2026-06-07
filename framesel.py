@@ -59,6 +59,8 @@ class Config:
     vis_weight: float = 0.5
     move_weight: float = 0.5
     process_every_n: int = 1
+    max_frames: int = 0  # 0 = без лимита; задаётся только бенчем (bench.py), не из CLI/конфига
+    save_outputs: bool = True  # бенч ставит False — мерить вычисление без записи кадров/JSON
     inference_size: tuple[int, int] = (1280, 720)
     orb_features: int = 300
     ransac_threshold: float = 5.0
@@ -515,6 +517,8 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
             move_scores[frame_count] = move_score
             frames_scored += 1
             frame_count += 1
+            if cfg.max_frames and frames_scored >= cfg.max_frames:
+                break
 
         total_scores = normalize_scores(vis_scores, move_scores, cfg.vis_weight, cfg.move_weight)
         if not total_scores:
@@ -526,6 +530,11 @@ def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
         threshold = select_frames(
             total_scores, fps, min_interval_frames, cfg.target_fps, total_frames
         )
+
+        # Бенч (save_outputs=False) меряет только вычисление: запись кадров, JSON и
+        # манифест — лишний I/O, для замера не нужны, пропускаем.
+        if not cfg.save_outputs:
+            return
 
         logger.info("Сохранение")
         saved_indices = save_frames(cap, total_scores, threshold, output_dir, min_interval_frames)

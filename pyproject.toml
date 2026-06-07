@@ -9,4 +9,5 @@ target-version = "py310"
 select = ["E", "F", "I", "W", "UP", "B"]
 
 [tool.pytest.ini_options]
-testpaths = ["test_framesel.py"]
+# Явный список (а не ".") — чтобы pytest не сканировал тесты внутри venv/.
+testpaths = ["test_framesel.py", "test_batch.py"]
