@@ -1,46 +1,34 @@
-"""Глобальный экспорт кадров для разметки — отдельный, легко откатываемый режим.
+"""Видео-вход: отбор кадров из одного видео, батча или групп видео.
 
-Зачем отдельный файл: это специальный режим вывода (возможно разовый), сознательно
-изолированный от framesel.py / batch.py, чтобы основной код не трогать и можно было
-откатиться, просто удалив global_export.py и test_global_export.py.
+Основной видео-сценарий проекта (фото-вход — в photos.py). Один
+видеофайл и батч — частный случай групп: без --groups все видео из --videos идут
+одной группой без выравнивания.
 
-Что делает, в отличие от обычного прогона:
-  * источник истины — groups.yaml: обрабатываются ТОЛЬКО перечисленные там видео;
+Что делает:
+  * источник видео — groups.yaml (--groups) или маска --videos (тогда одна авто-группа);
   * представленность групп выравнивается по их суммарной длине (короткие группы —
     выше множитель к target_fps, длинные — ниже), см. compute_group_multipliers;
-  * все кадры падают в ОДНУ папку с именем <priority>_<videoname>_frame<#frame>.jpg,
-    где priority — ГЛОБАЛЬНЫЙ ранг по интересности (0 = самый интересный во всём
-    наборе), дополненный нулями, чтобы алфавитная сортировка = порядок по убыванию
-    интересности.
-
-Своя move-метрика (score_frame_move) — сопоставимая между видео для глобального ранга:
-  * move = изменение формы позы (bbox-нормировка) + перемещение по сцене (сдвиг
-    центроида, нормированный на размер bbox → единицы тела, инвариант к дистанции);
-  * движение камеры компенсируется гомографией по фону, которая считается ТОЛЬКО
-    когда камера реально движется (Lucas–Kanade по фону, без ORB на каждом кадре);
-  * этим move учитывает и «человек двигается по сцене», и «машет руками на месте»,
-    оставаясь сопоставимым между видео (в отличие от orb-движения в долях кадра).
-
-Ограничение режима: select_mode по сути threshold (глобальный ранг строится по
-score; diversity сопоставимого скаляра интересности не даёт).
+  * по умолчанию все кадры падают в ОДНУ папку с именем
+    <priority>_<videoname>_frame<#frame>.jpg, где priority — ГЛОБАЛЬНЫЙ ранг по
+    интересности (0 = самый интересный), дополненный нулями: алфавитная сортировка =
+    порядок по убыванию интересности. Флаг --per-video возвращает классический
+    per-video вывод (своя папка selected_frames/ + JSON + run_info на каждое видео);
+  * move-метрика — общая score_frame_move из framesel (форма позы + перемещение по
+    сцене с компенсацией камеры), сопоставимая между видео для глобального ранга.
 
 Два этапа:
   1) скоринг по каждому видео (параллельно, своя модель в процессе) → СЫРЫЕ vis/move
-     отобранных кадров. Отбор кадров идёт на ЛОКАЛЬНОЙ нормировке (как в обычном
-     прогоне) и от состава батча НЕ зависит — меняет его только групповой множитель
-     к target_fps (через число кадров);
+     отобранных кадров. Отбор кадров идёт на ЛОКАЛЬНОЙ нормировке и от состава батча
+     НЕ зависит — меняет его только групповой множитель к target_fps (через число);
   2) глобальная нормировка vis/move по всему пулу отобранных кадров → total → ранг →
      раскладка кадров в общую папку (параллельно).
-
-ВНИМАНИЕ: тонкий цикл декодирования (pose-путь) и сохранение кадров здесь
-продублированы из framesel.process_video намеренно — ради изоляции. Если скоринг в
-framesel поменяют, эту копию надо будет синхронизировать вручную.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import glob
 import json
 import logging
 import multiprocessing as mp
@@ -50,21 +38,11 @@ import cv2
 import numpy as np
 import yaml
 
-from framesel import (
-    Config,
-    _vis_contrib,  # приватный кирпич occlusion-штрафа одного человека
-    aggregate_crowd,
-    associate_by_iou,
-    bbox_normalize,
-    load_config,
-    normalize_scores,
-    resolve_model_path,
-    select_threshold,
-    selected_indices,
-    set_seed,
-)
+from framesel import Config, load_config, resolve_model_path, set_seed
+from scoring import score_frame_move
+from selection import normalize_scores, select_threshold, selected_indices
 
-logger = logging.getLogger("global_export")
+logger = logging.getLogger("video")
 
 PRIORITY_WIDTH = 6  # ширина zero-pad для priority (хватит до 10^6 кадров)
 FRAME_WIDTH = 6  # ширина zero-pad для номера кадра в имени
@@ -74,18 +52,9 @@ DEFAULT_EXTS = ["mp4"]
 DEFAULT_STRENGTH = 0.4  # сила выравнивания: 0 — выкл, 1 — полное выравнивание по длине
 DEFAULT_CAP = 4.0  # потолок множителя (и пол 1/cap) — защита от очень коротких групп
 
-# Консервативная оценка для --workers auto на GPU (как в batch.py).
+# Консервативная оценка для --workers auto на GPU.
 PER_WORKER_VRAM_GB = 1.5
 VRAM_HEADROOM = 0.8
-
-# Параметры move-метрики (форма позы + перемещение по сцене) и детекции движения камеры.
-FLOW_MAX_POINTS = 200  # точек фона для оптического потока (детекция движения камеры)
-FLOW_QUALITY = 0.01  # порог качества углов goodFeaturesToTrack
-FLOW_MIN_DISTANCE = 8  # мин. расстояние между точками потока, px
-CAMERA_STATIC_PX = 1.5  # медианный сдвиг фона ниже порога → камера статична (гомография не нужна)
-MOVE_SHAPE_WEIGHT = 1.0  # вклад изменения формы позы (взмахи, наклоны на месте)
-MOVE_TRANSLATE_WEIGHT = 1.0  # вклад перемещения по сцене (в единицах размера тела)
-MOVE_SCALE = 1000.0  # общий масштаб move (перед глобальной нормировкой не влияет на ранг)
 
 
 # --------------------------------------------------------------------------- #
@@ -226,120 +195,6 @@ def clean_name(name: str) -> str:
     пробелы убираем, чтобы имя файла было удобным в shell.
     """
     return name.replace("_", "").replace(" ", "")
-
-
-# --------------------------------------------------------------------------- #
-# move-метрика: форма позы + перемещение по сцене (с компенсацией камеры)
-# --------------------------------------------------------------------------- #
-def _box_center(box: np.ndarray) -> np.ndarray:
-    """Центр bbox xyxy."""
-    return np.array([(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0], dtype=np.float32)
-
-
-def _box_diag(box: np.ndarray) -> float:
-    """Диагональ bbox xyxy — характерный размер тела для нормировки перемещения."""
-    w = float(box[2] - box[0])
-    h = float(box[3] - box[1])
-    return (w * w + h * h) ** 0.5 or 1.0
-
-
-def _estimate_camera_homography(
-    prev_gray: np.ndarray, curr_gray: np.ndarray, prev_boxes: list[np.ndarray], cfg: Config
-) -> np.ndarray | None:
-    """Гомография движения камеры prev→curr по фону, ТОЛЬКО если камера сдвинулась.
-
-    Берёт точки фона (вне bbox людей), гонит по ним разреженный оптический поток
-    (Lucas–Kanade) — это дёшево, ORB не нужен. Если медианный сдвиг фона ниже
-    CAMERA_STATIC_PX, считаем камеру статичной и возвращаем None (компенсация не
-    нужна). Иначе оцениваем гомографию по отслеженным точкам. Так полная гомография
-    считается лишь на кадрах, где камера реально движется.
-    """
-    mask = np.full(prev_gray.shape, 255, dtype=np.uint8)
-    for box in prev_boxes:
-        x1, y1, x2, y2 = (int(v) for v in box)
-        mask[max(0, y1) : y2, max(0, x1) : x2] = 0
-    pts = cv2.goodFeaturesToTrack(
-        prev_gray,
-        maxCorners=FLOW_MAX_POINTS,
-        qualityLevel=FLOW_QUALITY,
-        minDistance=FLOW_MIN_DISTANCE,
-        mask=mask,
-    )
-    if pts is None or len(pts) < cfg.min_matches:
-        return None  # фона мало для оценки → считаем статичной
-    nxt, status, _err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, pts, None)
-    if nxt is None:
-        return None
-    ok = status.ravel() == 1
-    good_prev = pts[ok].reshape(-1, 2)
-    good_nxt = nxt[ok].reshape(-1, 2)
-    if len(good_prev) < cfg.min_matches:
-        return None
-    median_shift = float(np.median(np.linalg.norm(good_nxt - good_prev, axis=1)))
-    if median_shift < CAMERA_STATIC_PX:
-        return None  # камера статична — компенсация не нужна
-    H, _ = cv2.findHomography(good_prev, good_nxt, cv2.RANSAC, cfg.ransac_threshold)
-    return H
-
-
-def score_frame_move(
-    results: list,
-    prev_gray: np.ndarray | None,
-    prev_boxes: list[np.ndarray],
-    prev_poses: list[np.ndarray],
-    prev_centroids: list[np.ndarray],
-    curr_gray: np.ndarray,
-    cfg: Config,
-) -> tuple[float, float, list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-    """vis (occlusion) + move = изменение формы позы + перемещение по сцене.
-
-    Перемещение центроида нормируется на размер bbox (единицы тела) — сопоставимо
-    между видео. Движение камеры компенсируется гомографией по фону, которая
-    считается ТОЛЬКО когда камера реально движется. Люди сопоставляются по IoU
-    (без трекера). Возвращает (vis, move, curr_boxes, curr_poses, curr_centroids) —
-    *_curr идут в prev_* для следующего кадра.
-    """
-    vis_contribs: list[float] = []
-    curr_boxes: list[np.ndarray] = []
-    curr_poses: list[np.ndarray] = []
-    curr_centroids: list[np.ndarray] = []
-
-    for r in results:
-        if r.keypoints is None or r.boxes is None:
-            continue
-        kpts = r.keypoints.xy.cpu().numpy()
-        boxes = r.boxes.xyxy.cpu().numpy()
-        confs = r.keypoints.conf.cpu().numpy() if r.keypoints.conf is not None else None
-        for i in range(kpts.shape[0]):
-            box = boxes[i]
-            curr_boxes.append(box)
-            curr_poses.append(bbox_normalize(kpts[i], box))
-            curr_centroids.append(_box_center(box))
-            if confs is not None:
-                vis_person = _vis_contrib(confs[i], cfg.visibility_threshold)
-                if vis_person > 0:
-                    vis_contribs.append(vis_person)
-
-    move_contribs: list[float] = []
-    if prev_boxes and prev_gray is not None:
-        cam_h = _estimate_camera_homography(prev_gray, curr_gray, prev_boxes, cfg)
-        matching = associate_by_iou(prev_boxes, curr_boxes, cfg.iou_threshold)
-        for ci, pi in matching.items():
-            # форма: изменение bbox-нормированной позы (взмахи/наклоны на месте)
-            shape = float(np.mean(np.linalg.norm(curr_poses[ci] - prev_poses[pi], axis=1)))
-            # перемещение: сдвиг центроида, компенсированный движением камеры, в долях тела
-            prev_c = prev_centroids[pi]
-            if cam_h is not None:
-                prev_c = cv2.perspectiveTransform(prev_c.reshape(1, 1, 2), cam_h).reshape(2)
-            disp = float(np.linalg.norm(curr_centroids[ci] - prev_c))
-            translate = disp / _box_diag(curr_boxes[ci])
-            move_contribs.append(
-                (MOVE_SHAPE_WEIGHT * shape + MOVE_TRANSLATE_WEIGHT * translate) * MOVE_SCALE
-            )
-
-    vis = aggregate_crowd(vis_contribs, cfg.crowd_alpha)
-    move = aggregate_crowd(move_contribs, cfg.crowd_alpha)
-    return vis, move, curr_boxes, curr_poses, curr_centroids
 
 
 # --------------------------------------------------------------------------- #
@@ -508,7 +363,7 @@ def _save_one(task: tuple) -> tuple[str, int, str]:
 # Воркеры / оркестрация
 # --------------------------------------------------------------------------- #
 def auto_workers(n_videos: int) -> int:
-    """Консервативная оценка числа воркеров (как в batch.py): по ядрам, на GPU — по VRAM."""
+    """Консервативная оценка числа воркеров: по ядрам CPU, на GPU — ещё и по VRAM."""
     cores = os.cpu_count() or 1
     try:
         import torch
@@ -600,8 +455,6 @@ def run_export(
             "move_weight": cfg.move_weight,
             "crowd_alpha": cfg.crowd_alpha,
             "iou_threshold": cfg.iou_threshold,
-            "move_algo": cfg.move_algo,
-            "select_mode": cfg.select_mode,
             "seed": cfg.seed,
         },
     }
@@ -611,18 +464,57 @@ def run_export(
     return manifest
 
 
+def _process_one_per_video(task: tuple) -> tuple[str, bool, str]:
+    """Воркер --per-video: классический per-video отбор и вывод (framesel.process_video)."""
+    name, path, cfg, threads = task
+    import torch
+    from ultralytics import YOLO
+
+    from framesel import process_video
+
+    torch.set_num_threads(threads)
+    cv2.setNumThreads(threads)
+    set_seed(cfg.seed)
+    try:
+        model = YOLO(cfg.model_path)
+        process_video(path, model, cfg)
+        return (name, True, "")
+    except Exception as exc:  # noqa: BLE001 — одно битое видео не роняет батч
+        return (name, False, str(exc))
+
+
+def run_per_video(paths: dict[str, str], cfg: Config, workers: int) -> None:
+    """Классический per-video вывод: на каждое видео своя папка selected_frames/ + JSON."""
+    names = list(paths)
+    threads = max(1, (os.cpu_count() or 1) // workers)
+    ctx = mp.get_context("spawn")
+    logger.info("Per-video: %d видео (%d воркеров × %d потоков)", len(names), workers, threads)
+    tasks = [(n, paths[n], cfg, threads) for n in names]
+    ok = 0
+    with cf.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
+        for name, success, err in ex.map(_process_one_per_video, tasks):
+            if success:
+                ok += 1
+                logger.info("  OK %s", name)
+            else:
+                logger.error("  ОШИБКА %s: %s", name, err)
+    logger.info("Готово (per-video): %d/%d видео.", ok, len(names))
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     parser = argparse.ArgumentParser(
-        description="Глобальный экспорт кадров для разметки (по группам из groups.yaml)"
+        description="Видео-вход: отбор кадров из видео/батча/групп (глоб. ранг или --per-video)"
     )
-    parser.add_argument("--groups", required=True, help="путь к groups.yaml")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--groups", help="groups.yaml: группы видео с выравниванием по длине")
+    src.add_argument("--videos", help="glob-маска видео (одна авто-группа без выравнивания: батч)")
     parser.add_argument(
         "--search-dir",
         action="append",
         dest="search_dirs",
-        help=f"каталог поиска видео (можно несколько; default: {DEFAULT_SEARCH_DIRS})",
+        help=f"каталог поиска видео для --groups (можно несколько; default: {DEFAULT_SEARCH_DIRS})",
     )
     parser.add_argument(
         "--ext",
@@ -632,6 +524,11 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", default="export_frames", help="общая папка для кадров")
     parser.add_argument("--workers", default="auto", help="число процессов или 'auto'")
+    parser.add_argument(
+        "--per-video",
+        action="store_true",
+        help="классический per-video вывод (своя папка + JSON на видео) вместо глобального ранга",
+    )
     parser.add_argument(
         "--balance-strength",
         type=float,
@@ -646,24 +543,27 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    search_dirs = args.search_dirs or DEFAULT_SEARCH_DIRS
-    exts = args.exts or DEFAULT_EXTS
-
     cfg = load_config()
-    # "auto" → конкретные веса по железу один раз в родителе (как в batch.py),
-    # чтобы воркеры получили уже развёрнутый путь, а не сентинел.
+    # "auto" → конкретные веса по железу один раз в родителе, чтобы воркеры получили
+    # уже развёрнутый путь, а не сентинел.
     cfg.model_path = resolve_model_path(cfg.model_path)
-    cfg.move_algo = "pose"  # режим требует pose (см. модульный docstring)
-    cfg.select_mode = "threshold"  # глобальный ранг строится по score
     set_seed(cfg.seed)
 
-    groups = parse_groups_file(args.groups)
-    names = [n for vids in groups.values() for n in vids]
-    logger.info("Групп: %d, видео в группах: %d", len(groups), len(names))
-
-    paths = resolve_video_paths(names, search_dirs, exts)
-    durations = {n: video_duration_sec(paths[n]) for n in names}
-    scale = compute_group_multipliers(groups, durations, args.balance_strength, args.balance_cap)
+    # Источник видео: группы (с выравниванием) или маска --videos (одна авто-группа).
+    if args.groups:
+        groups = parse_groups_file(args.groups)
+        names = [n for vids in groups.values() for n in vids]
+        paths = resolve_video_paths(
+            names, args.search_dirs or DEFAULT_SEARCH_DIRS, args.exts or DEFAULT_EXTS
+        )
+    else:
+        files = sorted(glob.glob(args.videos))
+        if not files:
+            parser.error(f"--videos: не найдено файлов по маске {args.videos!r}")
+        paths = {os.path.splitext(os.path.basename(f))[0]: f for f in files}
+        groups = {"all": list(paths)}  # одна авто-группа → множитель 1.0 (без выравнивания)
+        names = list(paths)
+    logger.info("Видео: %d (групп: %d)", len(names), len(groups))
 
     if args.workers == "auto":
         workers = auto_workers(len(names))
@@ -675,6 +575,12 @@ def main() -> None:
     workers = min(workers, len(names))
     logger.info("Воркеров: %d", workers)
 
+    if args.per_video:
+        run_per_video(paths, cfg, workers)
+        return
+
+    durations = {n: video_duration_sec(paths[n]) for n in names}
+    scale = compute_group_multipliers(groups, durations, args.balance_strength, args.balance_cap)
     manifest = run_export(paths, scale, cfg, args.output_dir, workers)
     logger.info(
         "Готово: сохранено %d кадров из %d видео (%d с ошибкой). Папка: %s",

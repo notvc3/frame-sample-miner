@@ -1,4 +1,4 @@
-"""Тесты global_export: парсинг групп, поиск файлов, множители, глобальный ранг,
+"""Тесты video: парсинг групп, поиск файлов, множители, глобальный ранг,
 move-метрика (форма позы + перемещение, детекция движения камеры).
 
 Все тесты без torch/видео — проверяют чистую логику (полный скоринг видео требует
@@ -9,17 +9,19 @@ import numpy as np
 import pytest
 
 from framesel import Config
-from global_export import (
-    PRIORITY_WIDTH,
+from scoring import (
     _box_center,
     _box_diag,
-    _estimate_camera_homography,
+    estimate_camera_homography,
+    score_frame_move,
+)
+from video import (
+    PRIORITY_WIDTH,
     clean_name,
     compute_group_multipliers,
     global_rank,
     parse_groups_file,
     resolve_video_paths,
-    score_frame_move,
 )
 
 
@@ -270,14 +272,14 @@ def test_box_center_and_diag():
 def test_camera_static_returns_none():
     # одинаковые кадры → нулевой оптический поток → камера статична → None
     gray = _gray_textured(seed=1)
-    assert _estimate_camera_homography(gray, gray.copy(), [], Config()) is None
+    assert estimate_camera_homography(gray, gray.copy(), [], Config()) is None
 
 
 def test_camera_moving_returns_homography():
     # сдвиг кадра на 12 px по x → поток выше порога → гомография не None
     gray = _gray_textured(seed=2)
     shifted = np.roll(gray, 12, axis=1)
-    H = _estimate_camera_homography(gray, shifted, [], Config())
+    H = estimate_camera_homography(gray, shifted, [], Config())
     assert H is not None
     assert H.shape == (3, 3)
 

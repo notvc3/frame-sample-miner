@@ -19,37 +19,35 @@ import pytest
 from framesel import (
     Config,
     VideoProcessingError,
-    _vis_contrib,
     add_settings_args,
-    aggregate_crowd,
     apply_settings_args,
+    load_config,
+    process_video,
+    resolve_model_path,
+    resolve_select_mode,
+    validate_crowd_alpha,
+    validate_frames_args,
+    validate_select_mode,
+    validate_weights,
+)
+from output import file_sha256, save_frames, save_image_frames
+from scoring import (
+    _vis_contrib,
+    aggregate_crowd,
     associate_by_iou,
     bbox_normalize,
-    compute_homography,
-    file_sha256,
+    iou,
+)
+from selection import (
     frame_distance,
     frames_target_count,
-    iou,
-    load_config,
     match_poses,
     normalize_scores,
     pose_distance,
-    process_video,
-    resolve_model_path,
-    resolve_move_algo,
-    resolve_select_mode,
-    save_frames,
-    save_image_frames,
-    score_frame,
     select_diverse,
     select_frames,
     select_threshold,
     selected_indices,
-    validate_crowd_alpha,
-    validate_frames_args,
-    validate_move_algo,
-    validate_select_mode,
-    validate_weights,
 )
 
 # ---- normalize_scores ----
@@ -127,16 +125,6 @@ def test_validate_weights():
         validate_weights(float("inf"), 0.5)
 
 
-def test_score_frame_returns_triple():
-    """Контракт score_frame — ровно 3 значения (vis, move, landmarks).
-
-    Пустой results не заходит в цикл, поэтому torch/YOLO не нужен. Тест фиксирует
-    арность, на которую завязана распаковка в process_video.
-    """
-    result = score_frame([], None, 100, 100, {}, Config())
-    assert result == (0.0, 0.0, {})
-
-
 # ---- aggregate_crowd (свёртка по числу людей) ----
 
 
@@ -182,7 +170,7 @@ def test_validate_crowd_alpha():
         validate_crowd_alpha(float("inf"))
 
 
-# ---- move_algo=pose: bbox-нормировка, IoU, ассоциация ----
+# ---- move-метрика: bbox-нормировка, IoU, ассоциация ----
 
 
 def test_bbox_normalize_basic():
@@ -235,15 +223,6 @@ def test_associate_by_iou_greedy_and_threshold():
 def test_associate_by_iou_empty_prev():
     """Нет предыдущих боксов → пустое сопоставление (первый кадр)."""
     assert associate_by_iou([], [np.array([0.0, 0.0, 1.0, 1.0])], 0.3) == {}
-
-
-def test_validate_move_algo():
-    """move_algo — только из известного множества."""
-    validate_move_algo("auto")
-    validate_move_algo("orb")
-    validate_move_algo("pose")
-    with pytest.raises(ValueError):
-        validate_move_algo("magic")
 
 
 # ---- diversity: расстояние между кадрами и farthest-point отбор ----
@@ -306,7 +285,7 @@ def test_select_diverse_respects_min_interval():
     """Соблюдается мин. интервал по индексу кадра (farthest-point на «линии»)."""
     cfg = Config()
     frame_poses = {i: [np.array([[float(i), 0.0]])] for i in range(5)}
-    vis = {i: 0.0 for i in range(5)}
+    vis = dict.fromkeys(range(5), 0.0)
     vis[0] = 10.0  # сид = 0
     picked = select_diverse(frame_poses, vis, target_count=5, min_interval_frames=2, cfg=cfg)
     assert picked == [0, 2, 4]
@@ -326,19 +305,10 @@ def test_validate_select_mode():
 
 
 def test_resolve_select_mode_auto_video_is_threshold():
-    """Видео: auto всегда → threshold (для разреженного переключается move_algo, не режим)."""
+    """Видео: auto всегда → threshold."""
     assert resolve_select_mode("auto") == "threshold"
     assert resolve_select_mode("threshold") == "threshold"  # явное не трогаем
     assert resolve_select_mode("diversity") == "diversity"
-
-
-def test_resolve_move_algo():
-    """auto на видео: плотный интервал → orb, разреженный → pose; папка → всегда pose."""
-    assert resolve_move_algo("auto", 0.04) == "orb"  # <= MAX_SAMPLE_INTERVAL_SEC
-    assert resolve_move_algo("auto", 1.0) == "pose"  # > MAX_SAMPLE_INTERVAL_SEC
-    assert resolve_move_algo("auto", 0.04, is_frames_dir=True) == "pose"  # папка — всегда pose
-    assert resolve_move_algo("orb", 1.0) == "orb"  # явное не трогаем (даже на разреженном)
-    assert resolve_move_algo("pose", 0.04) == "pose"
 
 
 def test_resolve_model_path_explicit_untouched():
@@ -430,7 +400,7 @@ def test_select_threshold_meets_target():
     assert selected_indices(scores, threshold, min_interval_frames=0) == [8, 9]
 
 
-# ---- общий CLI (framesel + batch) ----
+# ---- общий CLI-парсер ----
 
 
 def test_settings_args_roundtrip():
@@ -467,20 +437,6 @@ def test_crowd_alpha_flag_roundtrip_and_validation():
 
     with pytest.raises(ValueError):
         apply_settings_args(cfg, parser.parse_args(["--crowd-alpha", "-1"]))
-
-
-def test_move_algo_flag_roundtrip_and_choices():
-    """--move-algo переопределяет cfg; дефолт — auto; неизвестное значение отвергает argparse."""
-    assert Config().move_algo == "auto"  # дефолт — авто-выбор по интервалу
-    cfg = Config()
-    parser = argparse.ArgumentParser()
-    add_settings_args(parser, cfg)
-
-    apply_settings_args(cfg, parser.parse_args(["--move-algo", "pose"]))
-    assert cfg.move_algo == "pose"
-
-    with pytest.raises(SystemExit):  # choices=MOVE_ALGOS — argparse режет на парсинге
-        parser.parse_args(["--move-algo", "magic"])
 
 
 def test_select_flag_roundtrip_and_choices():
@@ -660,7 +616,7 @@ def test_file_sha256_missing_returns_none():
     assert file_sha256("no_such_file.bin") is None
 
 
-# ---- compute_homography (smoke, без YOLO) ----
+# ---- детекция движения камеры (smoke, без YOLO) ----
 
 
 def _textured_image(seed: int, shift: int = 0) -> np.ndarray:
@@ -670,22 +626,6 @@ def _textured_image(seed: int, shift: int = 0) -> np.ndarray:
     if shift:
         img = np.roll(img, shift, axis=1)
     return img
-
-
-def test_compute_homography_smoke():
-    """compute_homography отрабатывает на синтетике без YOLO: results=[] → маска не нужна."""
-    cfg = Config()
-    orb = cv2.ORB_create(nfeatures=cfg.orb_features)
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-
-    frame0 = _textured_image(seed=1)
-    h0, kp0, des0 = compute_homography(frame0, [], orb, bf, None, None, cfg)
-    assert h0 is None  # первый кадр — предыдущего нет, гомографии нет
-    assert des0 is not None  # признаки на текстуре найдены
-
-    frame1 = _textured_image(seed=1, shift=5)
-    h1, kp1, des1 = compute_homography(frame1, [], orb, bf, kp0, des0, cfg)
-    assert des1 is not None  # вызов со «вторым» кадром не падает и даёт дескрипторы
 
 
 # ---- детерминизм пайплайна ----
