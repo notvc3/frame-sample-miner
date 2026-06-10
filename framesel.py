@@ -1,7 +1,10 @@
-"""
-Отбор ключевых кадров из видео с компенсацией движения камеры.
+"""Ядро Frame Sample Miner: общая библиотека входов, без собственного CLI/__main__.
 
-Критерии: visibility (перекрытие точек) + movement (изменение позы).
+Точки входа-скрипты — video.py (видео/батч/группы) и photos.py (папка картинок);
+этот модуль они импортируют. Здесь: Config + load_config, валидаторы и resolve_*
+(model_path/select_mode), общий CLI-парсер (add_settings_args/apply_settings_args)
+и process_video — обработка одного видео (критерии: visibility = перекрытие точек,
+movement = move-метрика из scoring). Отбор — в selection, запись — в output.
 """
 
 from __future__ import annotations
@@ -30,8 +33,8 @@ from selection import (
 )
 
 # Тяжёлые ML-зависимости (torch/ultralytics) импортируются лениво — внутри
-# __main__ и process_video. Благодаря этому модуль можно импортировать для
-# unit-тестов чистой логики без установки torch (важно для быстрого CI).
+# process_video и точек входа (video.py/photos.py). Благодаря этому модуль можно
+# импортировать для unit-тестов чистой логики без установки torch (важно для CI).
 if TYPE_CHECKING:
     from ultralytics import YOLO
 
@@ -227,7 +230,19 @@ def set_seed(seed: int) -> None:
 def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
     """Обрабатывает одно видео: читает кадры, считает scores, отбирает и сохраняет.
 
-    Бросает VideoProcessingError при проблемах с входными данными (вместо sys.exit).
+    Публичная точка входа в библиотеку (её же зовёт video.py в режиме --per-video).
+    Параметры:
+      video_path — путь к видеофайлу;
+      model — уже загруженный ultralytics YOLO-pose (вызывающий создаёт его сам, чтобы
+        переиспользовать между видео); тип YOLO импортируется лениво — здесь только
+        для аннотации;
+      cfg — Config (см. load_config / apply_settings_args), задаёт все гиперпараметры.
+
+    Побочный эффект: при cfg.save_outputs пишет результаты рядом с видео
+    (<видео без расш.>/selected_frames/ + *_scores.json + run_info.json); при
+    save_outputs=False (бенч) только считает, ничего не пишет. Ничего не возвращает.
+    Бросает VideoProcessingError при проблемах с входными данными (вместо sys.exit),
+    чтобы вызывающий сам решал, завершать ли процесс.
     """
     if not os.path.exists(video_path):
         raise VideoProcessingError(f"Файл не найден: {video_path}")
