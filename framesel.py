@@ -224,9 +224,7 @@ def set_seed(seed: int) -> None:
         pass
 
 
-def process_video(
-    video_path: str, model: YOLO, cfg: Config
-) -> None:
+def process_video(video_path: str, model: YOLO, cfg: Config) -> None:
     """Обрабатывает одно видео: читает кадры, считает scores, отбирает и сохраняет.
 
     Бросает VideoProcessingError при проблемах с входными данными (вместо sys.exit).
@@ -484,4 +482,3 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     validate_crowd_alpha(cfg.crowd_alpha)
     validate_select_mode(cfg.select_mode)
     validate_frames_args(cfg.frames_keep, cfg.frames_min_gap)
-
