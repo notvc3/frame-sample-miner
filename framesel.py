@@ -79,6 +79,7 @@ class Config:
     inference_size: tuple[int, int] = (1280, 736)  # реальный imgsz YOLO (ширина, высота; кратно 32)
     ransac_threshold: float = 5.0  # порог RANSAC для гомографии компенсации камеры
     min_matches: int = 10  # минимум точек потока для оценки движения камеры
+    camera_static_px: float = 1.5  # медианный сдвиг фона ниже порога → камера статична
     seed: int = 0
 
 
@@ -109,6 +110,7 @@ def load_config(path: str = "config.yaml") -> Config:
         inference_size=tuple(raw.get("inference_size", d.inference_size)),
         ransac_threshold=float(raw.get("ransac_threshold", d.ransac_threshold)),
         min_matches=int(raw.get("min_matches", d.min_matches)),
+        camera_static_px=float(raw.get("camera_static_px", d.camera_static_px)),
         seed=int(raw.get("seed", d.seed)),
     )
 

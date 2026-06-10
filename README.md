@@ -40,19 +40,20 @@ pip install -r requirements.txt    # точные версии; полный loc
 
 ## Конфигурация
 
-Настройки в [`config.yaml`](config.yaml) (значения по умолчанию — в коде):
+Настройки в [`config.yaml`](config.yaml) — ниже текущие значения из репозитория
+(дефолты `Config` в коде применяются, только если `config.yaml` отсутствует):
 
 ```yaml
 model_path: auto              # CPU → yolo26n-pose, GPU → yolo26m-pose (или явный путь)
 seed: 0
-target_fps: 1.0
-min_interval_sec: 0.5
-process_every_n: 1
+target_fps: 0.43
+min_interval_sec: 0.6
+process_every_n: 3
 inference_size: [1280, 736]   # реальный imgsz YOLO (кратно 32)
 # ... см. config.yaml
 ```
 
-CLI-флаги переопределяют значения из конфига, конфиг — дефолты в коде.
+Приоритет значений: CLI-флаги → `config.yaml` → дефолты `Config` в коде.
 
 ## Использование
 
@@ -88,20 +89,23 @@ python photos.py photos/ --frames-keep 30 --unrelated
 входа задаётся по-разному: `video.py` — взаимоисключающие `--videos <маска>` или
 `--groups <файл>` (один обязателен); `photos.py` — позиционный аргумент-папка.
 
+Колонка «По умолчанию» — значения из текущего `config.yaml` (флаги без явного
+аргумента берут их; без `config.yaml` — дефолты `Config` в коде).
+
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `--model` | auto | Веса YOLO-pose: `auto` (CPU→n, GPU→m) или явный путь |
-| `--target-fps` | 1.0 | Целевая частота кадров (видео; по части, где есть люди) |
-| `--min-interval` | 0.5 | Минимальный интервал между кадрами, сек (видео) |
-| `--vis-weight` | 0.5 | Доля visibility-критерия в итоговом score |
-| `--move-weight` | 0.5 | Доля movement-критерия в итоговом score |
+| `--target-fps` | 0.43 | Целевая частота кадров (видео; по части, где есть люди) |
+| `--min-interval` | 0.6 | Минимальный интервал между кадрами, сек (видео) |
+| `--vis-weight` | 0.3 | Доля visibility-критерия в итоговом score |
+| `--move-weight` | 0.7 | Доля movement-критерия в итоговом score |
 | `--crowd-alpha` | 0.5 | Свёртка вкладов людей в score кадра: `N**alpha` (0=сумма, 1=среднее) |
 | `--iou-threshold` | 0.3 | Порог IoU для ассоциации людей между кадрами |
 | `--select` | auto | Отбор: `threshold` / `diversity` / `auto` (видео+упоряд. фото→threshold; `--unrelated`→diversity) |
 | `--frames-keep` | 0.1 | Папка: сколько кадров оставить (`>=1` число, `0<x<1` доля) |
 | `--frames-min-gap` | 0 | Папка: мин. зазор между отобранными, в кадрах |
 | `--unrelated` | (выкл) | Папка: кадры не связаны (разные сцены) → только `diversity` |
-| `--process-every` | 1 | Обрабатывать каждый N-й кадр |
+| `--process-every` | 3 | Обрабатывать каждый N-й кадр |
 | `--seed` | 0 | Seed для воспроизводимости |
 
 ## Низкий FPS и набор фото

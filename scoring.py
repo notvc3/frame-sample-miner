@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 FLOW_MAX_POINTS = 200  # точек фона для оптического потока (детекция движения камеры)
 FLOW_QUALITY = 0.01  # порог качества углов goodFeaturesToTrack
 FLOW_MIN_DISTANCE = 8  # мин. расстояние между точками потока, px
-CAMERA_STATIC_PX = 1.5  # медианный сдвиг фона ниже порога → камера статична (гомография не нужна)
 MOVE_SHAPE_WEIGHT = 1.0  # вклад изменения формы позы (взмахи, наклоны на месте)
 MOVE_TRANSLATE_WEIGHT = 1.0  # вклад перемещения по сцене (в единицах размера тела)
 MOVE_SCALE = 1000.0  # общий масштаб move (перед нормировкой не влияет на отбор/ранг)
@@ -91,8 +90,8 @@ def associate_by_iou(
 
     Возвращает {curr_idx: prev_idx}. Идём по парам в порядке убывания IoU и
     забираем каждого человека только один раз; пары ниже порога не сопоставляем.
-    Не зависит от FPS (нет накопления состояния трекера), поэтому работает там, где
-    model.track «скачет» по ID — на низком FPS / разреженном наборе кадров.
+    Не накапливает состояние и не требует трекинга, поэтому надёжна и не зависит от
+    FPS — работает на низком FPS / разреженном (прорежённом) наборе кадров.
     """
     pairs = []
     for ci, cb in enumerate(curr_boxes):
@@ -133,7 +132,7 @@ def estimate_camera_homography(
 
     Берёт точки фона (вне bbox людей), гонит по ним разреженный оптический поток
     (Lucas–Kanade) — это дёшево, ORB не нужен. Если медианный сдвиг фона ниже
-    CAMERA_STATIC_PX, считаем камеру статичной и возвращаем None (компенсация не
+    cfg.camera_static_px, считаем камеру статичной и возвращаем None (компенсация не
     нужна). Иначе оцениваем гомографию по отслеженным точкам. Так полная гомография
     считается лишь на кадрах, где камера реально движется.
     """
@@ -159,7 +158,7 @@ def estimate_camera_homography(
     if len(good_prev) < cfg.min_matches:
         return None
     median_shift = float(np.median(np.linalg.norm(good_nxt - good_prev, axis=1)))
-    if median_shift < CAMERA_STATIC_PX:
+    if median_shift < cfg.camera_static_px:
         return None  # камера статична — компенсация не нужна
     H, _ = cv2.findHomography(good_prev, good_nxt, cv2.RANSAC, cfg.ransac_threshold)
     return H
