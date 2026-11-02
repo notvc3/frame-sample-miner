@@ -38,7 +38,7 @@ import cv2
 import numpy as np
 import yaml
 
-from framesel import Config, load_config, resolve_model_path, set_seed
+from framesel import Config, add_settings_args, apply_settings_args, load_config, set_seed
 from scoring import score_frame_move
 from selection import normalize_scores, select_threshold, selected_indices
 
@@ -504,6 +504,7 @@ def run_per_video(paths: dict[str, str], cfg: Config, workers: int) -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
+    cfg = load_config()
     parser = argparse.ArgumentParser(
         description="Видео-вход: отбор кадров из видео/батча/групп (глоб. ранг или --per-video)"
     )
@@ -541,12 +542,15 @@ def main() -> None:
         default=DEFAULT_CAP,
         help=f"потолок множителя (и пол 1/cap) (default: {DEFAULT_CAP})",
     )
+    add_settings_args(parser, cfg)
     args = parser.parse_args()
 
-    cfg = load_config()
-    # "auto" → конкретные веса по железу один раз в родителе, чтобы воркеры получили
-    # уже развёрнутый путь, а не сентинел.
-    cfg.model_path = resolve_model_path(cfg.model_path)
+    # Флаги поверх config.yaml + валидация; "auto" там же разворачивается в конкретные
+    # веса по железу — один раз в родителе, чтобы воркеры получили путь, а не сентинел.
+    try:
+        apply_settings_args(cfg, args)
+    except ValueError as exc:
+        parser.error(str(exc))
     set_seed(cfg.seed)
 
     # Источник видео: группы (с выравниванием) или маска --videos (одна авто-группа).

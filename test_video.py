@@ -322,3 +322,38 @@ def test_score_frame_move_shape_detected():
     r2 = [_FakeResult([[10.0, 10.0], [80.0, 120.0], [30.0, 60.0]], conf, box)]
     _, m2, *_ = score_frame_move(r2, gray, pb, pp, pc, gray.copy(), cfg)
     assert m2 > 0.0  # изменение формы поймано
+
+
+def test_main_applies_settings_flags(monkeypatch, tmp_path):
+    """Флаги настроек (--target-fps, --min-interval, ...) доходят до cfg воркеров."""
+    import video
+
+    vid = tmp_path / "a.mp4"
+    vid.write_bytes(b"")
+    seen = {}
+
+    def fake_per_video(paths, cfg, workers):
+        seen["cfg"] = cfg
+
+    monkeypatch.setattr(video, "run_per_video", fake_per_video)
+    monkeypatch.setattr("framesel.resolve_model_path", lambda p: p)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "video.py",
+            "--videos",
+            str(vid),
+            "--per-video",
+            "--workers",
+            "1",
+            "--target-fps",
+            "3.0",
+            "--min-interval",
+            "0.2",
+            "--model",
+            "x.pt",
+        ],
+    )
+    video.main()
+    cfg = seen["cfg"]
+    assert (cfg.target_fps, cfg.min_interval_sec, cfg.model_path) == (3.0, 0.2, "x.pt")
