@@ -27,7 +27,8 @@ DEFAULT_BENCH_FRAMES = 150  # кадров на видео по умолчани
 def _timed_run(paths: dict[str, str], cfg: Config, workers: int) -> float:
     """Wall-время per-video обработки при заданном числе воркеров (без записи артефактов)."""
     t0 = time.perf_counter()
-    video.run_per_video(paths, cfg, workers)
+    if video.run_per_video(paths, cfg, workers) == 0:
+        raise SystemExit(f"все видео упали при workers={workers}")
     return time.perf_counter() - t0
 
 
@@ -85,6 +86,7 @@ def main() -> None:
         workers_list,
     )
 
+    video._ensure_weights(cfg)  # докачка/импорт ultralytics — вне первого замера
     base = None
     best = (0, 0.0)  # (workers, speedup)
     for w in workers_list:

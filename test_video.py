@@ -1,5 +1,6 @@
 """Тесты video: парсинг групп, поиск файлов, множители, глобальный ранг,
-move-метрика (форма позы + перемещение, детекция движения камеры).
+move-метрика (форма позы + перемещение, детекция движения камеры) + проброс флагов
+CLI в cfg (main с подменённым запуском).
 
 Все тесты без torch/видео — проверяют чистую логику (полный скоринг видео требует
 модели и покрывается smoke-прогоном).
@@ -330,30 +331,62 @@ def test_main_applies_settings_flags(monkeypatch, tmp_path):
 
     vid = tmp_path / "a.mp4"
     vid.write_bytes(b"")
+    weights = tmp_path / "x.pt"  # явный путь весов должен существовать
+    weights.write_bytes(b"")
     seen = {}
 
     def fake_per_video(paths, cfg, workers):
         seen["cfg"] = cfg
 
     monkeypatch.setattr(video, "run_per_video", fake_per_video)
-    monkeypatch.setattr("framesel.resolve_model_path", lambda p: p)
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "video.py",
-            "--videos",
-            str(vid),
-            "--per-video",
-            "--workers",
-            "1",
-            "--target-fps",
-            "3.0",
-            "--min-interval",
-            "0.2",
-            "--model",
-            "x.pt",
-        ],
-    )
+    argv = ["video.py", "--videos", str(vid), "--per-video", "--workers", "1"]
+    argv += ["--model", str(weights)]
+    monkeypatch.setattr("sys.argv", argv + ["--target-fps", "3.0", "--min-interval", "0.2"])
     video.main()
     cfg = seen["cfg"]
-    assert (cfg.target_fps, cfg.min_interval_sec, cfg.model_path) == (3.0, 0.2, "x.pt")
+    assert (cfg.target_fps, cfg.min_interval_sec, cfg.model_path) == (3.0, 0.2, str(weights))
+
+    # невалидные настройки → parser.error (SystemExit) до запуска воркеров
+    for bad in (["--vis-weight", "0", "--move-weight", "0"], ["--process-every", "0"]):
+        monkeypatch.setattr("sys.argv", argv + bad)
+        with pytest.raises(SystemExit):
+            video.main()
+
+
+def test_main_exit_code_on_nothing_saved(monkeypatch, tmp_path, caplog):
+    """0 сохранённых кадров / 0 успешных видео → код выхода 1;
+    diversity без --per-video — предупреждение."""
+    import video
+
+    vid = tmp_path / "a.mp4"
+    vid.write_bytes(b"")
+    weights = tmp_path / "x.pt"
+    weights.write_bytes(b"")
+    argv = ["video.py", "--videos", str(vid), "--workers", "1", "--model", str(weights)]
+    manifest = {"frames_saved": 0, "videos_processed": 1, "videos_failed": []}
+    monkeypatch.setattr(video, "video_duration_sec", lambda p: 10.0)
+    monkeypatch.setattr(video, "run_export", lambda *a, **k: manifest)
+    monkeypatch.setattr("sys.argv", argv + ["--select", "diversity"])
+    with caplog.at_level("WARNING", logger=video.logger.name):
+        with pytest.raises(SystemExit) as exc:
+            video.main()
+    assert exc.value.code == 1
+    assert "без --per-video не поддерживается" in caplog.text
+
+    monkeypatch.setattr(video, "run_per_video", lambda paths, cfg, workers: 0)
+    monkeypatch.setattr("sys.argv", argv + ["--per-video"])
+    with pytest.raises(SystemExit) as exc:
+        video.main()
+    assert exc.value.code == 1
+
+
+def test_ensure_weights_raises_on_unknown_stock_name(monkeypatch, tmp_path):
+    """Опечатка в стоковом имени: ultralytics ничего не качает и молча возвращает имя."""
+    import ultralytics.utils.downloads as dl
+
+    import video
+
+    missing = str(tmp_path / "yolo26q-poze.pt")
+    monkeypatch.setattr(dl, "attempt_download_asset", lambda f: missing)
+    with pytest.raises(FileNotFoundError):
+        video._ensure_weights(Config(model_path=missing))

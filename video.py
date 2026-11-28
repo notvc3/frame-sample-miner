@@ -13,7 +13,7 @@
     интересности (0 = самый интересный), дополненный нулями: алфавитная сортировка =
     порядок по убыванию интересности. Флаг --per-video возвращает классический
     per-video вывод (своя папка selected_frames/ + JSON + run_info на каждое видео);
-  * move-метрика — общая score_frame_move из framesel (форма позы + перемещение по
+  * move-метрика — общая score_frame_move из scoring (форма позы + перемещение по
     сцене с компенсацией камеры), сопоставимая между видео для глобального ранга.
 
 Два этапа:
@@ -33,12 +33,22 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import sys
+from dataclasses import asdict
 
 import cv2
 import numpy as np
 import yaml
 
-from framesel import Config, add_settings_args, apply_settings_args, load_config, set_seed
+from framesel import (
+    Config,
+    add_settings_args,
+    apply_settings_args,
+    load_config,
+    resolve_select_mode,
+    set_seed,
+)
+from output import file_sha256
 from scoring import score_frame_move
 from selection import normalize_scores, select_threshold, selected_indices
 
@@ -378,6 +388,21 @@ def auto_workers(n_videos: int) -> int:
     return max(1, min(n_videos, (cores // 4) or 1))
 
 
+def _ensure_weights(cfg: Config) -> None:
+    """Докачать стоковый вес один раз в родителе: safe_download ultralytics пишет прямо
+    в конечный файл, и воркеры пула, качая параллельно, читали бы недокачанный.
+    cfg.model_path заменяется найденным путём."""
+    if not os.path.isfile(cfg.model_path):
+        from ultralytics.utils.downloads import attempt_download_asset
+
+        cfg.model_path = str(attempt_download_asset(cfg.model_path))
+        if not os.path.isfile(cfg.model_path):
+            raise FileNotFoundError(
+                f"вес {cfg.model_path} не найден и не скачан: "
+                "не стоковое имя ultralytics или нет сети"
+            )
+
+
 def run_export(
     paths: dict[str, str],
     scale: dict[str, float],
@@ -387,6 +412,7 @@ def run_export(
 ) -> dict:
     """Полный прогон: параллельный скоринг → глобальный ранг → параллельная раскладка."""
     os.makedirs(output_dir, exist_ok=True)
+    _ensure_weights(cfg)
     names = list(paths)
     threads = max(1, (os.cpu_count() or 1) // workers)
     ctx = mp.get_context("spawn")  # spawn обязателен для CUDA в дочерних процессах
@@ -448,15 +474,8 @@ def run_export(
             for p in ranked
         ],
         "fps_scale": scale,
-        "config": {
-            "target_fps": cfg.target_fps,
-            "min_interval_sec": cfg.min_interval_sec,
-            "vis_weight": cfg.vis_weight,
-            "move_weight": cfg.move_weight,
-            "crowd_alpha": cfg.crowd_alpha,
-            "iou_threshold": cfg.iou_threshold,
-            "seed": cfg.seed,
-        },
+        "model": {"path": cfg.model_path, "sha256": file_sha256(cfg.model_path)},
+        "config": asdict(cfg),
     }
     with open(os.path.join(output_dir, "export_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
@@ -483,8 +502,12 @@ def _process_one_per_video(task: tuple) -> tuple[str, bool, str]:
         return (name, False, str(exc))
 
 
-def run_per_video(paths: dict[str, str], cfg: Config, workers: int) -> None:
-    """Классический per-video вывод: на каждое видео своя папка selected_frames/ + JSON."""
+def run_per_video(paths: dict[str, str], cfg: Config, workers: int) -> int:
+    """Классический per-video вывод: на каждое видео своя папка selected_frames/ + JSON.
+
+    Возвращает число успешно обработанных видео (код выхода решает вызывающий).
+    """
+    _ensure_weights(cfg)
     names = list(paths)
     threads = max(1, (os.cpu_count() or 1) // workers)
     ctx = mp.get_context("spawn")
@@ -499,6 +522,7 @@ def run_per_video(paths: dict[str, str], cfg: Config, workers: int) -> None:
             else:
                 logger.error("  ОШИБКА %s: %s", name, err)
     logger.info("Готово (per-video): %d/%d видео.", ok, len(names))
+    return ok
 
 
 def main() -> None:
@@ -551,6 +575,12 @@ def main() -> None:
         apply_settings_args(cfg, args)
     except ValueError as exc:
         parser.error(str(exc))
+    if not args.per_video and resolve_select_mode(cfg.select_mode) != "threshold":
+        # общий ранг всегда отбирает порогом; diversity работает только в --per-video
+        logger.warning(
+            "select_mode=%s без --per-video не поддерживается — отбор пороговый",
+            cfg.select_mode,
+        )
     set_seed(cfg.seed)
 
     # Источник видео: группы (с выравниванием) или маска --videos (одна авто-группа).
@@ -580,7 +610,8 @@ def main() -> None:
     logger.info("Воркеров: %d", workers)
 
     if args.per_video:
-        run_per_video(paths, cfg, workers)
+        if run_per_video(paths, cfg, workers) == 0:
+            sys.exit(1)
         return
 
     durations = {n: video_duration_sec(paths[n]) for n in names}
@@ -593,6 +624,8 @@ def main() -> None:
         len(manifest["videos_failed"]),
         args.output_dir,
     )
+    if manifest["frames_saved"] == 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

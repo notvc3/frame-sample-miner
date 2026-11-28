@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -86,7 +87,9 @@ class Config:
 def load_config(path: str = "config.yaml") -> Config:
     """Загружает настройки из YAML-файла. Если файла нет — возвращает Config по умолчанию."""
     if not os.path.exists(path):
+        logger.info("Конфиг %s не найден — дефолты Config", os.path.abspath(path))
         return Config()
+    logger.info("Конфиг: %s", os.path.abspath(path))
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
     d = Config()  # дефолты — единый источник истины
@@ -479,8 +482,8 @@ def add_settings_args(parser: argparse.ArgumentParser, cfg: Config) -> None:
 def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     """Переносит значения флагов из args в cfg и валидирует. Общая для всех входов.
 
-    Валидация долей критериев (vis/move) здесь (после применения CLI) — единая точка
-    для обоих входов: её вызывают входы (photos, video, bench), поэтому в load_config её больше нет.
+    Валидация настроек — здесь, после применения флагов: единая точка для всех входов
+    (photos, video, bench); load_config не валидирует.
     """
     cfg.model_path = resolve_model_path(args.model)
     cfg.target_fps = args.target_fps
@@ -499,3 +502,16 @@ def apply_settings_args(cfg: Config, args: argparse.Namespace) -> None:
     validate_crowd_alpha(cfg.crowd_alpha)
     validate_select_mode(cfg.select_mode)
     validate_frames_args(cfg.frames_keep, cfg.frames_min_gap)
+    if not (math.isfinite(cfg.target_fps) and cfg.target_fps > 0):
+        raise ValueError(f"target_fps должен быть конечным и > 0: {cfg.target_fps}")
+    if not (math.isfinite(cfg.min_interval_sec) and cfg.min_interval_sec >= 0):
+        raise ValueError(f"min_interval_sec должен быть конечным и >= 0: {cfg.min_interval_sec}")
+    if cfg.process_every_n < 1:
+        raise ValueError(f"process_every_n должен быть >= 1: {cfg.process_every_n}")
+    # Голое стоковое имя (yolo*.pt) ultralytics найдёт в weights_dir или скачает сам;
+    # путь с каталогом или нестоковое имя должны существовать, иначе опечатка в --model
+    # всплывёт только в каждом воркере.
+    name = os.path.basename(cfg.model_path)
+    stock = cfg.model_path == name and re.fullmatch(r"yolo[\w.-]*\.pt", name)
+    if not stock and not os.path.exists(cfg.model_path):  # каталоги *_openvino_model/ тоже
+        raise ValueError(f"Файл весов не найден: {cfg.model_path}")
